@@ -1147,7 +1147,7 @@ Return ONLY a valid JSON object matching this exact schema (no markdown fences, 
 }
 Rules:
 1. Extract EVERY single transaction line accurately. Never drop wrapped lines.
-2. Ensure openingBalance + sum(credits) - sum(debits) matches closingBalance to the exact cent.
+2. Copy balances as printed; never adjust amounts to force a match. For debit-only invoices and receipts with no opening balance, use openingBalance 0 and the printed positive grand total as closingBalance.
 3. All amounts must be numeric floats rounded to 2 decimal places.`;
 
     const userMessageContent = isVisionMode
@@ -1229,7 +1229,13 @@ Rules:
       if (tx.type === "credit") creditsCents += Math.round(tx.amount * 100);
       else debitsCents += Math.round(tx.amount * 100);
     }
-    const calculatedClosingCents = openingCents + creditsCents - debitsCents;
+    const documentType = String(parsed.documentType || "bank_statement");
+    // 与 src/lib/schema.ts 一致：零期初、纯支出的发票和收据按应付总额核对，现金流仍为负。
+    const isInvoiceOrReceipt = ["saas_invoice", "vat_receipt", "invoice", "receipt"].includes(documentType);
+    const calculatedClosingCents =
+      isInvoiceOrReceipt && openingCents === 0 && creditsCents === 0
+        ? debitsCents
+        : openingCents + creditsCents - debitsCents;
     const discrepancyCents = closingCents - calculatedClosingCents;
 
     if (env.DB) {
@@ -1251,7 +1257,7 @@ Rules:
 
     const result = {
       documentTitle: String(parsed.documentTitle || fileName),
-      documentType: String(parsed.documentType || "bank_statement"),
+      documentType,
       institution: String(parsed.institution || "Financial Institution"),
       accountOrInvoiceNumber: String(parsed.accountOrInvoiceNumber || "N/A"),
       statementPeriod: String(parsed.statementPeriod || "Statement Period"),

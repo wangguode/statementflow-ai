@@ -1,34 +1,20 @@
-<div align="center">
+# StatementFlow AI · 从 PDF 对账单到 Excel 和 CSV
 
-# 📊 StatementFlow AI // 跨境银行对账单与税票 AI 解析及复式平账核验平台
-### (B2B PDF Bank Statement & Tax Invoice to Verified Excel Micro-SaaS)
+[English](./README.md) · [在线试用](https://statementflow.win) · [修复 CSV 导入格式](https://statementflow.win/tools/quickbooks-csv-fixer) · [转换 OFX / QFX / QBO](https://statementflow.win/tools/ofx-qbo-to-csv)
 
-[![Live Demo](https://img.shields.io/badge/Live_Demo-Cloudflare_Workers-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://statementflow.win)
-[![Zhihu](https://img.shields.io/badge/知乎-@王果ai_(1.2w+_关注)-0084FF?style=flat-square&logo=zhihu&logoColor=white)](https://www.zhihu.com/people/wang-guo-ha-53)
-[![Next.js](https://img.shields.io/badge/Stack-Next.js_+_TypeScript-000000?style=flat-square&logo=next.js&logoColor=white)](https://github.com/wangguode/statementflow-ai)
-[![Reconciliation](https://img.shields.io/badge/Reconciliation-$0.01_Deterministic-10B981?style=flat-square)](https://statementflow.win)
-[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](https://github.com/wangguode/statementflow-ai)
+StatementFlow 从 PDF 对账单里提取交易明细，复算期末余额，再导出表格供人核对。它也支持发票和收据。第一次使用，建议先用样例走一遍流程。
 
-[🌐 在线使用 (Live Demo)](https://statementflow.win) · [📖 知乎专栏 (@王果ai)](https://www.zhihu.com/people/wang-guo-ha-53) · [🧠 AI Agent 与语音工程知识库](https://github.com/wangguode/ai-agent-voice) · [🧩 知枢智能体 (Zhishu Agent)](https://github.com/wangguode/zhishu-agent)
+## 1. 余额对上了，为什么还要核对明细？
 
-</div>
+试着从四笔模拟流水中删掉一笔 **800 美元的收入**和一笔**等额支出**。期末余额仍是 **12,374.50 美元**，但收入总额从 3,300 美元降到了 2,500 美元。
 
----
+[复现这个实验](https://github.com/wangguode/wangguode/blob/main/cases/statement.md)。独立脚本拿一份已知完整的记录逐行比对，才能指出第 3、4 行漏了。只看期末余额，发现不了这个问题。
 
-## 1. 为什么做这个项目？（核心痛点破局）
+导出前，先对照原账单检查交易笔数、收入总额和支出总额。哪一项有出入，就回到原文逐笔核查。
 
-跨境电商、出海 SaaS 团队与国际财务人员每月需要处理大量来自海外银行（如摩根大通 JPMorgan Chase）、支付网关（Stripe）与海外电商平台（Amazon Business UK/EU）的非结构化 PDF/CSV/TXT 账单与 VAT 增值税发票。
+**数据处理方式**：浏览器能在本地提取 PDF 文本，但后续如果选用远程识别服务，文本或页面图片可能会发给服务端。处理敏感文件前，请先确认所选模式。
 
-直接把财务账单丢给通用大模型存在**三大致命隐患**：
-1. **大模型算术幻觉（LLM Arithmetic Hallucination）**：LLM 擅长语义提取，但极易在多行金额累加时算错几美分，导致会计入账无法平账。
-2. **公式注入安全漏洞（CSV/Excel Formula Injection）**：交易摘要中若包含 `=CMD|...` 或 `+`、`-`、`@` 前缀，导入财务软件或 Excel 时会触发高危宏命令执行。
-3. **API 挂死与密钥泄露风险**：缺少超时熔断、退避重试与确定性降级策略，上游模型一旦限流（`429`）就会导致业务中断。
-
-**StatementFlow AI** 采用 **“AI 语义提取 + TypeScript 确定性复式记账平账引擎”** 的混合架构，彻底解决上述工程痛点。
-
----
-
-## 2. 全栈系统架构图（双模提取引擎 + 确定性复式平账核验）
+## 2. 系统架构
 
 <p align="center">
   <picture>
@@ -37,20 +23,15 @@
   </picture>
 </p>
 
-> 架构遵循 AgentScope 2.0 工业级全景架构范式，涵盖左侧扫描 OCR/多源单据接入协议与审计工作台、顶部 JSON Schema 校验与财务基础设施、中上部跨境多币种企业财税场景胶囊与品牌核心、中央双模提取引擎与确定性复式平账状态机、右侧平账证明与导出工具链，以及底部运行时可观测体系。支持随 GitHub 主题自动在明亮/暗色模式间切换。
+## 3. 一笔交易在代码里经过哪些步骤？
 
----
+- **提取**：[规则解析器](./src/lib/heuristic-parser.ts)结合文本格式和相邻行的余额变化识别交易。[AI 提取模块](./src/lib/ai-extractor.ts)处理模型调用、超时、重试与降级。
+- **核对**：处理银行对账单时，[`computeReconciliation`](./src/lib/schema.ts) 用期初余额加收入、减支出，算出期末余额，再与账单上的金额比较。差额四舍五入到小数点后两位，达到一分就标为不平。
+- **导出**：[导出模块](./src/lib/export-utils.ts)生成含交易明细和汇总的双工作表 `.xlsx` 文件，也支持 QuickBooks 和 Xero 的 CSV 格式，并转义可能被表格软件当成公式的文本。
 
-## 3. 核心工程能力与 AI 安全基线 (Core Architecture & Safety Baseline)
+### 支付与套餐
 
-- **双模结构化提取引擎**（`src/lib/ai-extractor.ts` & `src/lib/heuristic-parser.ts`）：
-  - **开箱即用零 Key 模式**：无需配置任何 API Key，内置确定性正则与相邻行余额差分算法即可秒级解析国际主流银行账单。
-  - **生产级大模型接入**：支持在界面内动态切换 OpenAI、DeepSeek、阿里云百炼（通义千问 `Qwen`）或本地 `Ollama`，内置严格超时控制（`AbortSignal.timeout`）、`429`/`5xx` 指数退避重试、SSRF 地址校验与失败自动降级。
-- **分币不差的确定性复式平账引擎**（`computeReconciliation` in `src/lib/schema.ts`）：
-  - **绝不依赖 LLM 做加减法**。所有汇总金额均由 TypeScript 确定性计算，严格校验会计恒等式：`期初余额 (Opening Balance) + 总贷方 (Total Credits) - 总借方 (Total Debits) = 期末余额 (Closing Balance)`，精确到 `$0.01` 美分级差额告警。
-- **防公式注入安全导出**（`src/lib/export-utils.ts`）：
-  - 在生成多工作表 SpreadsheetML `.xls` 或 UTF-8 BOM `.csv` 前，自动对 `=`、`+`、`-`、`@` 前缀进行安全转义，阻断电子表格公式注入攻击。
-- **海外合规商业化闭环**（`worker.ts`）：
+- **支付回调校验**（`worker.ts`）：
   - 内置 **Creem.io**（Merchant of Record 全球税务代缴 — `$29` 终身买断 Pro / `$199` 记账所无限席位试点），并使用 `timingSafeEqualHex` 实现抗时序攻击的 HMAC-SHA256 Webhook 签名验真。
 
 ---

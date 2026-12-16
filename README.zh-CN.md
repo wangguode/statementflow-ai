@@ -16,6 +16,8 @@ StatementFlow 从 PDF 对账单里提取交易明细，复算期末余额，再�
 
 ### 03/04 是 3 月 4 日，还是 4 月 3 日？
 
+PDF 第一页的 `03/04/2026` 有两种读法。如果同一份账单第二页有一笔交易日期为 `13/04/2026`，[对账工作台](https://statementflow.win/#workbench)就会把第一笔识别为 4 月 3 日。无法判断时，工作台会暂停导出。点 **Edit text**，核对原件后把日期改成 `YYYY-MM-DD` 格式，再重新提取。
+
 在 [CSV 导入工具](https://statementflow.win/tools/quickbooks-csv-fixer)里试试下图的四笔流水。没有足够线索时，先按原始账单选择日或月在前，再导出。两笔同日同额的咖啡消费都会保留。遇到错列或 `1O0.00` 这样的金额，先修改原始行。
 
 [![合成流水：日期有歧义时，暂停导出并标明记录位置](./assets/statementflow-csv.png)](https://statementflow.win/tools/quickbooks-csv-fixer)

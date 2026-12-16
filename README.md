@@ -16,6 +16,8 @@ On page 2, line 3 of this synthetic PDF, the amount reads `1O.25`. The workbench
 
 ### Is 03/04 March 4 or April 3?
 
+In a PDF, `03/04/2026` on page 1 could mean either date. If page 2 contains a transaction dated `13/04/2026`, the [workbench](https://statementflow.win/#workbench) reads the first date as April 3. If the order is unclear, export pauses. Choose **Edit text**, check the original and enter the date as `YYYY-MM-DD` before retrying.
+
 Try the four synthetic rows below in the [CSV import tool](https://statementflow.win/tools/quickbooks-csv-fixer). When the file gives no clue, choose the date order from the original statement before exporting. Both identical coffee purchases are kept by default. Fix shifted columns or amounts such as `1O0.00` in the source first.
 
 [![Synthetic transactions: export pauses and identifies the ambiguous date](./assets/statementflow-csv.png)](https://statementflow.win/tools/quickbooks-csv-fixer)

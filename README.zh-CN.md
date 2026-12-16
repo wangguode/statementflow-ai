@@ -8,6 +8,12 @@ StatementFlow 从 PDF 对账单里提取交易明细，复算期末余额，再�
 
 [![合成样例：期末余额比复算结果少 20 美元](./assets/statementflow-workbench.png)](https://statementflow.win/#workbench)
 
+### 03/04 是 3 月 4 日，还是 4 月 3 日？
+
+在 [CSV 导入工具](https://statementflow.win/tools/quickbooks-csv-fixer)里试试下图的四笔流水。没有足够线索时，先按原始账单选择日或月在前，再导出。两笔同日同额的咖啡消费都会保留。遇到错列或 `1O0.00` 这样的金额，先修改原始行。
+
+[![合成流水：日期有歧义时，暂停导出并标明记录位置](./assets/statementflow-csv.png)](https://statementflow.win/tools/quickbooks-csv-fixer)
+
 ## 1. 余额对上了，为什么还要核对明细？
 
 试着从四笔模拟流水中删掉一笔 **800 美元的收入**和一笔**等额支出**。期末余额仍是 **12,374.50 美元**，但收入总额从 3,300 美元降到了 2,500 美元。

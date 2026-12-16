@@ -8,6 +8,12 @@ A missing $20 debit can hide in a long statement. [Open the workspace](https://s
 
 [![Synthetic statement with a negative $20 difference](./assets/statementflow-workbench.png)](https://statementflow.win/#workbench)
 
+### Is 03/04 March 4 or April 3?
+
+Try the four synthetic rows below in the [CSV import tool](https://statementflow.win/tools/quickbooks-csv-fixer). When the file gives no clue, choose the date order from the original statement before exporting. Both identical coffee purchases are kept by default. Fix shifted columns or amounts such as `1O0.00` in the source first.
+
+[![Synthetic transactions: export pauses and identifies the ambiguous date](./assets/statementflow-csv.png)](https://statementflow.win/tools/quickbooks-csv-fixer)
+
 ## 1. What a matching balance can miss
 
 Remove a deposit and a withdrawal of **USD 800 each** from a four-row statement. The closing balance still reads **USD 12,374.50**, but total deposits drop from USD 3,300 to USD 2,500.

@@ -30,7 +30,9 @@ Remove a deposit and a withdrawal of **USD 800 each** from a four-row statement.
 
 Before exporting, compare transaction counts, total deposits and total withdrawals with the original statement. If a total differs, check individual rows against the source.
 
-**Data handling:** extracting text from a PDF in the browser is a separate step from sending text or page images to a remote extraction service. Check the selected processing mode before using sensitive files.
+**Test a split transaction.** [Download the synthetic example](https://statementflow.win/#example), choose **Upload file**, keep **Local** selected and run extraction. Groceries on page one and 10.25 on page two should form one entry. Expect three rows and a closing balance of 129.75. A matching balance cannot rule out offsetting errors or verify your general ledger.
+
+**Where does the file go?** Local parses one selectable-text statement in your browser. Bank guides use session storage to pass text to the workspace; saving recent results on this device is optional. Running Cloud AI OCR sends text or page images to the extraction service and model provider. Send only synthetic or redacted examples for manual review. [Data handling](https://statementflow.win/privacy)
 
 ## 2. Full-Stack System Architecture
 
@@ -49,14 +51,9 @@ Before exporting, compare transaction counts, total deposits and total withdrawa
 - **Reconcile.** For bank statements, [`computeReconciliation`](./src/lib/schema.ts) adds credits to the opening balance, subtracts debits and compares the result with the reported closing balance. It rounds the difference to two decimal places and flags a gap of one cent or more.
 - **Export.** [Export utilities](./src/lib/export-utils.ts) build a two-sheet `.xlsx` workbook, QuickBooks and Xero CSVs, and escape formula-like text in CSV fields.
 
-### Checkout and plans
+### Exports, pilots and deployment
 
-- **Webhook verification** (`worker.ts`):
-  - Integrated **Creem.io** (Global Merchant of Record — `$29` one-time Pro / `$199` Firm Pilot) with `timingSafeEqualHex` HMAC-SHA256 webhook verification.
-
-**Plans:** Free preview + `$29` one-time Pro lifetime unlock (via Creem.io) · `$199` 14-day Bookkeeping Firm Pilot · `$999` Air-Gapped Self-Hosted Docker.
-
-[Affiliate program](https://www.creem.io/affiliates/statementflow) · [PDF text extraction notes](https://dev.to/wangguode/zero-upload-bank-statement-parsing-why-we-moved-pdf-extraction-100-client-side-1lhp)
+Unedited samples allow full exports. Full exports for your own files require a one-time $29 license. For a $199, 14-day pilot, agree on layouts, export columns and acceptance criteria first. Assess private deployment separately and test offline requirements with networking disabled. Cloud OCR and remote model calls need connectivity. [Review plans](https://statementflow.win/#pricing)
 
 ---
 

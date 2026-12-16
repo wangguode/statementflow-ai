@@ -8,6 +8,12 @@ A missing $20 debit can hide in a long statement. [Open the workspace](https://s
 
 [![Synthetic statement with a negative $20 difference](./assets/statementflow-workbench.png)](https://statementflow.win/#workbench)
 
+### A letter O in a dollar amount
+
+On page 2, line 3 of this synthetic PDF, the amount reads `1O.25`. The workbench pauses export. Choose **Edit text** to select the line, compare it with the original, and change the letter `O` to `0` only if the statement shows `10.25`. Run extraction again to check the balance.
+
+[![Synthetic PDF: the workbench flags page 2, line 3 before export](./assets/statementflow-pdf-review.png)](https://statementflow.win/#workbench)
+
 ### Is 03/04 March 4 or April 3?
 
 Try the four synthetic rows below in the [CSV import tool](https://statementflow.win/tools/quickbooks-csv-fixer). When the file gives no clue, choose the date order from the original statement before exporting. Both identical coffee purchases are kept by default. Fix shifted columns or amounts such as `1O0.00` in the source first.

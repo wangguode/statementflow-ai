@@ -8,6 +8,12 @@ StatementFlow 从 PDF 对账单里提取交易明细，复算期末余额，再�
 
 [![合成样例：期末余额比复算结果少 20 美元](./assets/statementflow-workbench.png)](https://statementflow.win/#workbench)
 
+### 金额里的 O 是字母，还是数字 0？
+
+这份合成 PDF 的第 2 页第 3 行，金额被读成了 `1O.25`。工作台会暂停导出。点击 **Edit text**，出错的整行会被选中。先核对原件，确认金额是 `10.25` 后再把字母 `O` 改为数字 `0`，重新提取并核对余额。
+
+[![合成 PDF：工作台标出第 2 页第 3 行，暂停导出](./assets/statementflow-pdf-review.png)](https://statementflow.win/#workbench)
+
 ### 03/04 是 3 月 4 日，还是 4 月 3 日？
 
 在 [CSV 导入工具](https://statementflow.win/tools/quickbooks-csv-fixer)里试试下图的四笔流水。没有足够线索时，先按原始账单选择日或月在前，再导出。两笔同日同额的咖啡消费都会保留。遇到错列或 `1O0.00` 这样的金额，先修改原始行。

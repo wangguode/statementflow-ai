@@ -4,6 +4,10 @@
 
 StatementFlow extracts transactions from PDF statements, compares the calculated and reported closing balances, and exports the result for review. It also handles invoices and receipts. Start with a sample document before trying your own data.
 
+A missing $20 debit can hide in a long statement. [Open the workspace](https://statementflow.win/#workbench) and choose **Open sample** for the balanced example. The separate synthetic case below shows what to look for: the reported balance is $3,310 but the rows add up to $3,330. Check the source before exporting.
+
+[![Synthetic statement with a negative $20 difference](./assets/statementflow-workbench.png)](https://statementflow.win/#workbench)
+
 ## 1. What a matching balance can miss
 
 Remove a deposit and a withdrawal of **USD 800 each** from a four-row statement. The closing balance still reads **USD 12,374.50**, but total deposits drop from USD 3,300 to USD 2,500.

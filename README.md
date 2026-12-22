@@ -1,6 +1,13 @@
 # StatementFlow AI · Bank statements to Excel and CSV
 
-[简体中文](./README.zh-CN.md) · [Try the app](https://statementflow.win) · [CSV import fixer](https://statementflow.win/tools/quickbooks-csv-fixer) · [OFX / QFX / QBO converter](https://statementflow.win/tools/ofx-qbo-to-csv)
+**Reconcile bank statements before you export them.** Parse PDF statements in the browser, compare calculated and reported closing balances, and export Excel or QuickBooks / Xero CSV.
+
+[![Live](https://img.shields.io/badge/live-statementflow.win-2563eb?style=flat-square)](https://statementflow.win)
+![Next.js](https://img.shields.io/badge/Next.js-black?style=flat-square&logo=nextdotjs)
+![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-f38020?style=flat-square)
+![License MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)
+
+[简体中文](./README.zh-CN.md) · [Try the app](https://statementflow.win) · [CSV import fixer](https://statementflow.win/tools/quickbooks-csv-fixer) · [OFX / QFX / QBO converter](https://statementflow.win/tools/ofx-qbo-to-csv) · [Quick start](#4-quick-start--regression-evaluation) · [Author profile](https://github.com/wangguode)
 
 StatementFlow extracts transactions from PDF statements, compares the calculated and reported closing balances, and exports the result for review. It also handles invoices and receipts. Start with a sample document before trying your own data.
 
@@ -59,6 +66,8 @@ Unedited samples allow full exports. Full exports for your own files require a o
 
 ## 4. Quick Start & Regression Evaluation
 
+Stack: Next.js, React, pdf.js (`pdfjs-dist`) for local parsing and SheetJS (`xlsx`) for workbooks, deployed on Cloudflare Workers. Requires Node.js 24 or later (`.nvmrc`, `engines`).
+
 ### Run Locally (Zero Configuration)
 
 ```bash
@@ -87,3 +96,5 @@ node scripts/eval-extractor.mjs
 
 - **UI Scaffold Attribution**: Frontend scaffold adapted from [`JCodesMore/ai-website-cloner-template`](https://github.com/JCodesMore/ai-website-cloner-template) (Commit `ee3f5a2`, **MIT License**).
 - **License**: **MIT License**.
+
+See also: [LaunchPulse](https://github.com/wangguode/launchpulse) · [TERRA](https://github.com/wangguode/terra-world-travel) · [Profile](https://github.com/wangguode)

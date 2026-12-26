@@ -1,43 +1,45 @@
-<div align="center">
+# StatementFlow AI · Bank statements to Excel and CSV
 
-# 📊 StatementFlow AI // Deterministic Financial Statement Parser & Double-Entry Audit Engine
-### B2B PDF Bank Statement & Tax Invoice to Verified Excel Micro-SaaS ($0.01 Cent-Perfect Reconciliation)
+**Reconcile bank statements before you export them.** Parse PDF statements in the browser, compare calculated and reported closing balances, and export Excel or QuickBooks / Xero CSV.
 
-[![Product Hunt](https://img.shields.io/badge/Product_Hunt-Live_Today-DA552F?style=flat-square&logo=producthunt&logoColor=white)](https://www.producthunt.com/products/statementflow-ai-2/launches/statementflow-ai-2)
-[![Live App](https://img.shields.io/badge/Live_App-statementflow.win-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://statementflow.win)
-[![Next.js](https://img.shields.io/badge/Stack-Next.js_+_TypeScript-000000?style=flat-square&logo=next.js&logoColor=white)](https://github.com/wangguode/statementflow-ai)
-[![Reconciliation](https://img.shields.io/badge/Reconciliation-$0.00_Deterministic-10B981?style=flat-square)](https://statementflow.win)
-[![Banks](https://img.shields.io/badge/Banks_&_Ledgers-105+_Formats-0066CC?style=flat-square)](https://statementflow.win/sitemap.xml)
-[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](./LICENSE)
+[![Live](https://img.shields.io/badge/live-statementflow.win-2563eb?style=flat-square)](https://statementflow.win)
+![Next.js](https://img.shields.io/badge/Next.js-black?style=flat-square&logo=nextdotjs)
+![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-f38020?style=flat-square)
+![License MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)
 
-**🇺🇸 English** | [🇨🇳 简体中文](./README.zh-CN.md) · [🌐 Live App (`statementflow.win`)](https://statementflow.win) · [🤝 30% Affiliate Program](https://www.creem.io/affiliates/statementflow) · [📖 Zero-Upload Deep-Dive (DEV.to)](https://dev.to/wangguode/zero-upload-bank-statement-parsing-why-we-moved-pdf-extraction-100-client-side-1lhp)
+[简体中文](./README.zh-CN.md) · [Try the app](https://statementflow.win) · [CSV import fixer](https://statementflow.win/tools/quickbooks-csv-fixer) · [OFX / QFX / QBO converter](https://statementflow.win/tools/ofx-qbo-to-csv) · [Quick start](#4-quick-start--regression-evaluation) · [Author profile](https://github.com/wangguode)
 
-</div>
+StatementFlow extracts transactions from PDF statements, compares the calculated and reported closing balances, and exports the result for review. It also handles invoices and receipts. Start with a sample document before trying your own data.
 
-> **Key Capabilities (v2.2)**:
-> - 🔒 **100% Browser-Local Batch Multi-PDF Parsing (`pdfjs-dist`)**: Drop multiple monthly PDFs at once—text extraction runs locally in your browser tab with zero server file uploads.
-> - 🤖 **Hybrid Edge AI + Vision OCR (`/api/extract`)**: Structured extraction for both digital PDFs and scanned PDFs/photos (no user API key required), paired with deterministic cent-level reconciliation (`Opening + Credits - Debits === Ending` to `$0.00`).
-> - 📊 **Zero-Warning Native `.xlsx` + QuickBooks & Xero CSV**: Export multi-sheet OOXML `.xlsx` (Transactions + Reconciliation Summary), native QuickBooks Online 3-col CSV, and Xero 5-col CSV.
-> - 🛠️ **Free Browser-Local Accounting Utilities**:
->   - [QuickBooks & Xero CSV Import Fixer](https://statementflow.win/tools/quickbooks-csv-fixer) (dates, split Debit/Credit merge, currency/brackets cleanup, sign flip)
->   - [OFX / QFX / QBO to CSV Converter](https://statementflow.win/tools/ofx-qbo-to-csv) (OFX 1.x SGML & 2.x XML, fixes Error -16802)
-> - 🌍 **105+ Bank & Accounting Formats**: Dedicated converters for US, UK, Canada, Australia/NZ, Europe & APAC banks.
-> - 💳 **Transparent Pricing**: Free preview + `$29` one-time Pro lifetime unlock (via Creem.io) · `$199` 14-day Bookkeeping Firm Pilot · `$999` Air-Gapped Self-Hosted Docker.
+A missing $20 debit can hide in a long statement. [Open the workspace](https://statementflow.win/#workbench) and choose **Open sample** for the balanced example. The separate synthetic case below shows what to look for: the reported balance is $3,310 but the rows add up to $3,330. Check the source before exporting.
 
----
+[![Synthetic statement with a negative $20 difference](./assets/statementflow-workbench.png)](https://statementflow.win/#workbench)
 
-## 1. Why StatementFlow AI?
+### A letter O in a dollar amount
 
-Finance teams, cross-border SaaS operators, and accountants process thousands of unstructured bank statements (JPMorgan Chase, Stripe, Barclays) and VAT invoices every month.
+On page 2, line 3 of this synthetic PDF, the amount reads `1O.25`. The workbench pauses export. Choose **Edit text** to select the line, compare it with the original, and change the letter `O` to `0` only if the statement shows `10.25`. Run extraction again to check the balance.
 
-Feeding raw financial documents directly into a generic LLM wrapper causes **three fatal production failures**:
-1. **LLM Arithmetic Hallucination**: LLMs excel at semantic extraction, but frequently drift by a few cents when summing multi-page transaction ledgers—breaking month-end book closure.
-2. **Spreadsheet Formula Injection (CSV/Excel CVE)**: Malicious or unvetted transaction memos beginning with `=CMD|...`, `+`, `-`, or `@` execute arbitrary formulas or macros when opened in Microsoft Excel.
-3. **API Stalls & Key Exposure**: Lack of timeouts, exponential backoff, and deterministic fallback leaves pipelines broken on upstream `429` rate limits.
+[![Synthetic PDF: the workbench flags page 2, line 3 before export](./assets/statementflow-pdf-review.png)](https://statementflow.win/#workbench)
 
-**StatementFlow AI** enforces a strict **hybrid boundary**: *AI for semantic extraction, TypeScript deterministic state machines for cent-perfect double-entry reconciliation.*
+### Is 03/04 March 4 or April 3?
 
----
+In a PDF, `03/04/2026` on page 1 could mean either date. If page 2 contains a transaction dated `13/04/2026`, the [workbench](https://statementflow.win/#workbench) reads the first date as April 3. If the order is unclear, export pauses. Choose **Edit text**, check the original and enter the date as `YYYY-MM-DD` before retrying.
+
+Try the four synthetic rows below in the [CSV import tool](https://statementflow.win/tools/quickbooks-csv-fixer). When the file gives no clue, choose the date order from the original statement before exporting. Both identical coffee purchases are kept by default. Fix shifted columns or amounts such as `1O0.00` in the source first.
+
+[![Synthetic transactions: export pauses and identifies the ambiguous date](./assets/statementflow-csv.png)](https://statementflow.win/tools/quickbooks-csv-fixer)
+
+## 1. What a matching balance can miss
+
+Remove a deposit and a withdrawal of **USD 800 each** from a four-row statement. The closing balance still reads **USD 12,374.50**, but total deposits drop from USD 3,300 to USD 2,500.
+
+[Reproduce this example](https://github.com/wangguode/wangguode/blob/main/cases/statement.md) with four synthetic rows. The example uses a separate reference list to identify missing lines. A balance check by itself cannot do that.
+
+Before exporting, compare transaction counts, total deposits and total withdrawals with the original statement. If a total differs, check individual rows against the source.
+
+**Test a split transaction.** [Download the synthetic example](https://statementflow.win/#example), choose **Upload file**, keep **Local** selected and run extraction. Groceries on page one and 10.25 on page two should form one entry. Expect three rows and a closing balance of 129.75. A matching balance cannot rule out offsetting errors or verify your general ledger.
+
+**Where does the file go?** Local parses one selectable-text statement in your browser. Bank guides use session storage to pass text to the workspace; saving recent results on this device is optional. Running Cloud AI OCR sends text or page images to the extraction service and model provider. Send only synthetic or redacted examples for manual review. [Data handling](https://statementflow.win/privacy)
 
 ## 2. Full-Stack System Architecture
 
@@ -50,21 +52,21 @@ Feeding raw financial documents directly into a generic LLM wrapper causes **thr
 
 ---
 
-## 3. Core Engineering & AI Safety Baseline
+## 3. Follow a transaction through the code
 
-- **Dual-Mode Extraction Engine** (`src/lib/ai-extractor.ts` & `src/lib/heuristic-parser.ts`):
-  - **Zero-Key Deterministic Mode**: No API key required. Built-in regex profiles and adjacent-row running balance differential algorithms parse major bank formats locally in milliseconds.
-  - **Production LLM Routing**: Seamlessly switch between OpenAI, DeepSeek, Qwen, or local `Ollama` with `AbortSignal.timeout`, `429`/`5xx` exponential backoff, SSRF URL validation, and deterministic fallback.
-- **Cent-Perfect Double-Entry Reconciliation** (`computeReconciliation` in `src/lib/schema.ts`):
-  - **Never lets an LLM do math**. Enforces integer-cent arithmetic on `Opening Balance + Total Credits - Total Debits == Closing Balance` with `$0.01` discrepancy pinpointing.
-- **Formula-Injection Safe Exports** (`src/lib/export-utils.ts`):
-  - Neutralizes `=`, `+`, `-`, `@` prefixes before generating native multi-sheet OOXML `.xlsx`, QuickBooks 3-col CSV, Xero 5-col CSV, or UTF-8 BOM `.csv` exports.
-- **Commercial Checkout & Timing-Safe Webhooks** (`worker.ts`):
-  - Integrated **Creem.io** (Global Merchant of Record — `$29` one-time Pro / `$199` Firm Pilot) with `timingSafeEqualHex` HMAC-SHA256 webhook verification.
+- **Extract.** The [rule-based parser](./src/lib/heuristic-parser.ts) uses patterns and changes in running balances. The [AI extractor](./src/lib/ai-extractor.ts) handles provider calls, timeouts, retries and fallback.
+- **Reconcile.** For bank statements, [`computeReconciliation`](./src/lib/schema.ts) adds credits to the opening balance, subtracts debits and compares the result with the reported closing balance. It rounds the difference to two decimal places and flags a gap of one cent or more.
+- **Export.** [Export utilities](./src/lib/export-utils.ts) build a two-sheet `.xlsx` workbook, QuickBooks and Xero CSVs, and escape formula-like text in CSV fields.
+
+### Exports, pilots and deployment
+
+Unedited samples allow full exports. Full exports for your own files require a one-time $29 license. For a $199, 14-day pilot, agree on layouts, export columns and acceptance criteria first. Assess private deployment separately and test offline requirements with networking disabled. Cloud OCR and remote model calls need connectivity. [Review plans](https://statementflow.win/#pricing)
 
 ---
 
 ## 4. Quick Start & Regression Evaluation
+
+Stack: Next.js, React, pdf.js (`pdfjs-dist`) for local parsing and SheetJS (`xlsx`) for workbooks, deployed on Cloudflare Workers. Requires Node.js 24 or later (`.nvmrc`, `engines`).
 
 ### Run Locally (Zero Configuration)
 
@@ -94,3 +96,5 @@ node scripts/eval-extractor.mjs
 
 - **UI Scaffold Attribution**: Frontend scaffold adapted from [`JCodesMore/ai-website-cloner-template`](https://github.com/JCodesMore/ai-website-cloner-template) (Commit `ee3f5a2`, **MIT License**).
 - **License**: **MIT License**.
+
+See also: [LaunchPulse](https://github.com/wangguode/launchpulse) · [TERRA](https://github.com/wangguode/terra-world-travel) · [Profile](https://github.com/wangguode)

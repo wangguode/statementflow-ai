@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -10,22 +10,29 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  FileCheck2,
   FileSpreadsheet,
   FileText,
+  LockKeyhole,
+  Pencil,
   Plus,
   RefreshCw,
+  ScanLine,
   RotateCcw,
   Search,
   Settings2,
   ShieldCheck,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
+import { FAQ_ITEMS } from "@/components/statement-copy";
+import { StatementExample } from "@/components/statement-example";
 import { SAMPLE_PRESETS, findSampleById } from "@/lib/samples";
 import { trackSfEvent } from "@/lib/telemetry";
 import { PSEO_BANK_ENTRIES, findPseoBankBySlug } from "@/lib/pseo-banks";
 import { computeReconciliation } from "@/lib/schema";
-import { parseDocumentHeuristically } from "@/lib/heuristic-parser";
+import { INFERRED_BALANCE, parseDocumentHeuristically } from "@/lib/heuristic-parser";
 import { extractWithAISafety } from "@/lib/ai-extractor";
 import {
   buildCsvContent,
@@ -98,39 +105,35 @@ const ALL_CATEGORIES: TransactionCategory[] = [
 const PIPELINE_STAGES = [
   {
     stepWord: "First",
-    title: "Ingest PDF & Text",
-    durationLabel: "180 ms",
+    title: "Open a file",
     shareClass: "lg:col-span-3",
     bgClass: "bg-[#141413] text-[#f5f5f7]",
     detail:
-      "Extracts raw character streams or multi-page binary PDF buffers without storing sensitive banking credentials.",
+      "Open one text PDF, CSV or TXT file locally. Scans and batch merging require cloud processing.",
   },
   {
     stepWord: "Second",
-    title: "Schema Extraction",
-    durationLabel: "1,120 ms",
-    shareClass: "lg:col-span-4",
+    title: "Review entries",
+    shareClass: "lg:col-span-3",
     bgClass: "bg-[#0066cc] text-white",
     detail:
-      "Normalizes dates, merchant descriptors, tax columns, and signed cashflow directions via strict JSON schema validation.",
+      "Check transaction dates, merchants and amounts. Correct any credit or debit marked the wrong way.",
   },
   {
     stepWord: "Third",
-    title: "Balance Equation",
-    durationLabel: "40 ms",
+    title: "Compare balances",
     shareClass: "lg:col-span-3",
     bgClass: "bg-[#262624] text-[#f5f5f7]",
     detail:
-      "Executes deterministic cent-level arithmetic to verify Opening + Credits - Debits against Closing Balance.",
+      "Compare the calculated closing balance to the statement. Check any estimated balances against the original.",
   },
   {
     stepWord: "Fourth",
-    title: "Ledger Export",
-    durationLabel: "90 ms",
-    shareClass: "lg:col-span-2",
+    title: "Export your rows",
+    shareClass: "lg:col-span-3",
     bgClass: "bg-[#cfcec9] text-[#141413]",
     detail:
-      "Generates zero-warning native multi-sheet Excel (.xlsx), QuickBooks/Xero CSV, and audit-ready JSON.",
+      "Export both sheets to Excel, or choose CSV for QuickBooks or Xero.",
   },
 ];
 
@@ -181,33 +184,6 @@ const ARCHIVAL_PLATES = [
   },
 ];
 
-const FAQ_ITEMS = [
-  {
-    q: "How does StatementFlow prevent AI arithmetic hallucinations?",
-    a: "Language models only parse line-item text and merchant categories. Every subtotal, tax sum, and closing discrepancy is recalculated deterministically in TypeScript using exact cent-rounded arithmetic: Opening Balance + Total Credits - Total Debits = Calculated Closing.",
-  },
-  {
-    q: "Do I need an OpenAI or DeepSeek API key to test the workbench?",
-    a: "No. Local Zero-Upload Mode runs out of the box with three verified multi-currency presets and a deterministic browser-local parser for PDF/CSV uploads, plus 2 free Cloud AI runs. You can also attach your own HTTPS OpenAI, DeepSeek, or Qwen API key (BYOK) anytime.",
-  },
-  {
-    q: "What happens if the LLM endpoint times out or returns malformed JSON?",
-    a: "Long multi-page PDFs are automatically split into line-safe chunks and wrapped in a 42-second AbortController timeout. If an upstream model stalls or omits fields, Local Zero-Upload mode parses standard statements offline in milliseconds.",
-  },
-  {
-    q: "Will exported files open cleanly in Excel, QuickBooks, and Xero?",
-    a: "Yes. CSV exports include a UTF-8 BOM header and smart formula-injection escaping (preserving signed negative debits like -1842.60) so QuickBooks Online, Xero, and Excel import with zero errors. The Excel (.xlsx) option outputs a native multi-worksheet OOXML workbook.",
-  },
-  {
-    q: "Are uploaded bank statements or API keys stored on a server?",
-    a: "Never. In Local 0-Upload mode, 0 bytes leave your browser. In Cloud AI OCR mode, ephemeral buffers are parsed in-memory and discarded immediately. Your optional BYOK API key stays exclusively in browser localStorage.",
-  },
-  {
-    q: "How does global tax compliance work for Pro ($29) and Firm Pilot ($199)?",
-    a: "StatementFlow uses Creem.io as our authorized Merchant of Record to handle EU VAT, UK VAT, and US state sales tax automatically with compliant tax receipts and a 14-day 100% money-back guarantee.",
-  },
-];
-
 function formatMoney(amount: number, currency = "USD"): string {
   const symbolMap: Record<string, string> = {
     USD: "$",
@@ -224,56 +200,103 @@ function formatMoney(amount: number, currency = "USD"): string {
   return amount < 0 ? `-${sym}${absFormatted}` : `${sym}${absFormatted}`;
 }
 
-function resolveInitialBankPreset() {
-  if (typeof window === "undefined") {
-    return { preset: SAMPLE_PRESETS[0], notice: "" };
-  }
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const bankSlug = params.get("bank");
-    if (bankSlug) {
-      const bank = findPseoBankBySlug(bankSlug);
-      if (bank) {
-        const matched =
-          SAMPLE_PRESETS.find((s) => s.id === bank.recommendedSampleId) ||
-          SAMPLE_PRESETS[0];
-        return {
-          preset: matched,
-          notice: `Pre-configured studio for ${bank.institutionName} (${bank.targetFormat}).`,
-        };
-      }
-    }
-  } catch {
-    // ignore URL parsing errors
-  }
-  return { preset: SAMPLE_PRESETS[0], notice: "" };
+// Read-only illustration: no extraction, saved ledger or funnel event until opened.
+function SamplePreview({ sample, onOpen }: {
+  sample: (typeof SAMPLE_PRESETS)[number];
+  onOpen: () => void;
+}) {
+  const { currency, transactions, reconciliation: summary, documentType } = sample.result;
+  const money = (amount: number) => formatMoney(amount, currency);
+  const rows = transactions.slice(0, 4);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <span className="text-sm font-semibold text-blue-700">Sample preview · Synthetic data</span>
+          <h3 className="mt-0.5 text-xl font-semibold">{sample.name}</h3>
+        </div>
+        <button type="button" onClick={onOpen} className="sf-btn inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 text-sm font-semibold text-blue-800 hover:bg-blue-100">
+          Open sample <ArrowUpRight className="size-4" />
+        </button>
+      </div>
+      <dl className="grid grid-cols-2 gap-y-3 rounded-xl border border-slate-200 bg-slate-50 py-4 sm:grid-cols-3">
+        <div className="px-3 sm:px-5">
+          <dt className="text-sm text-slate-600">Calculated total</dt>
+          <dd className="mt-1 text-lg font-semibold sm:text-xl">{money(summary.calculatedClosing)}</dd>
+        </div>
+        <div className="border-l border-slate-200 px-3 sm:px-5">
+          <dt className="text-sm text-slate-600">{documentType === "bank_statement" ? "Closing balance" : "Total due"}</dt>
+          <dd className="mt-1 text-lg font-semibold sm:text-xl">{money(summary.closingBalance)}</dd>
+        </div>
+        <div className="col-span-2 flex items-center justify-between px-3 sm:col-auto sm:block sm:border-l sm:border-slate-200 sm:px-5">
+          <dt className="text-sm text-slate-600">Difference</dt>
+          <dd className={`flex items-center gap-2 text-lg font-semibold sm:mt-1 sm:text-xl ${summary.isBalanced ? "text-emerald-800" : "text-rose-800"}`}>
+            {summary.isBalanced && <CheckCircle2 className="size-5" />}{money(summary.discrepancy)}
+          </dd>
+        </div>
+      </dl>
+      <div className="overflow-hidden rounded-lg border border-slate-200">
+        <table className="w-full text-left text-sm" aria-label="Sample transactions">
+          <thead className="bg-slate-50 text-[13px] text-slate-600">
+            <tr className="[&>th]:px-3 [&>th]:py-2.5 [&>th]:font-medium">
+              <th className="hidden sm:table-cell">Date</th>
+              <th>Merchant</th>
+              <th className="hidden sm:table-cell">Category</th>
+              <th className="text-right">Amount ({currency})</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(tx => (
+              <tr key={tx.id} className="border-t border-slate-200 [&>td]:px-3 [&>td]:py-3">
+                <td className="hidden text-slate-600 sm:table-cell">{tx.date}</td>
+                <td className="font-medium">{tx.merchant}</td>
+                <td className="hidden text-slate-600 sm:table-cell">{tx.category}</td>
+                <td className={`text-right font-semibold whitespace-nowrap ${tx.type === "credit" ? "text-emerald-800" : ""}`}>
+                  {tx.type === "credit" ? "+" : "−"}{money(tx.amount)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="flex max-w-none items-start gap-2 text-sm text-slate-600">
+        <FileSpreadsheet className="mt-0.5 size-4 shrink-0 text-emerald-800" />
+        {rows.length} of {transactions.length} rows shown. Export the unedited sample to try both Excel sheets.
+      </p>
+    </div>
+  );
 }
 
+// 静态导出与首次水合使用同一份默认值；之后才展示浏览器保存的设置。
+const subscribeToHydration = () => () => {};
+const clientSnapshot = () => true;
+const serverSnapshot = () => false;
+
 export function StatementWorkbench() {
+  const hydrated = useSyncExternalStore(subscribeToHydration, clientSnapshot, serverSnapshot);
   // 当前选中的预设样本与输入源模式（支持从 /convert/[slug]?bank=... 深链自动预载入）
   const [selectedSampleId, setSelectedSampleId] = useState<string>(
-    () => resolveInitialBankPreset().preset.id
+    SAMPLE_PRESETS[0].id
   );
   const [inputMode, setInputMode] = useState<"sample" | "upload" | "paste">(
-    "sample"
+    "paste"
   );
-  const [customRawText, setCustomRawText] = useState<string>(
-    () => resolveInitialBankPreset().preset.rawPreviewText
-  );
+  const [customRawText, setCustomRawText] = useState("");
   const [uploadedFileName, setUploadedFileName] = useState<string>("");
   const [uploadedPdfBase64, setUploadedPdfBase64] = useState<string>("");
   const [uploadedPageImages, setUploadedPageImages] = useState<string[]>([]);
 
   // 当前结构化提取结果（支持行内实时编辑与重算）
   const [extraction, setExtraction] = useState<ExtractionResult>(() => {
-    const { preset } = resolveInitialBankPreset();
+    const preset = SAMPLE_PRESETS[0];
     return {
       ...preset.result,
       meta: {
         modeUsed: "demo_sample",
-        providerName: "Verified Preset",
+        providerName: "Synthetic sample",
         modelName: "Deterministic Ledger Engine",
-        latencyMs: 38,
+        latencyMs: 0,
         warnings: [],
       },
     };
@@ -284,7 +307,7 @@ export function StatementWorkbench() {
   const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
 
   // AI 配置与计费状态（惰性初始化）
-  const [aiConfig, setAiConfig] = useState<AIConfigSettings>(() => {
+  const [storedAiConfig, setAiConfig] = useState<AIConfigSettings>(() => {
     if (typeof window === "undefined") return DEFAULT_AI_CONFIG;
     try {
       const savedAi = window.localStorage.getItem(STORAGE_KEY_AI);
@@ -295,7 +318,7 @@ export function StatementWorkbench() {
       return DEFAULT_AI_CONFIG;
     }
   });
-  const [billing, setBilling] = useState<BillingState>(() => {
+  const [storedBilling, setBilling] = useState<BillingState>(() => {
     if (typeof window === "undefined") return DEFAULT_BILLING;
     try {
       const savedBilling = window.localStorage.getItem(STORAGE_KEY_BILLING);
@@ -306,6 +329,8 @@ export function StatementWorkbench() {
       return DEFAULT_BILLING;
     }
   });
+  const aiConfig = hydrated ? storedAiConfig : DEFAULT_AI_CONFIG;
+  const billing = hydrated ? storedBilling : DEFAULT_BILLING;
   const [gateway] = useState<"creem" | "stripe">(
     "creem"
   );
@@ -322,6 +347,9 @@ export function StatementWorkbench() {
   const [engineMode, setEngineMode] = useState<"local_zero_upload" | "cloud_ai">(
     "local_zero_upload"
   );
+  const [ledgerReady, setLedgerReady] = useState(false);
+  const [rememberLedger, setRememberLedger] = useState(false);
+  const inputRevision = useRef(0);
   const [isExtracting, setIsExtracting] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [batchFiles, setBatchFiles] = useState<{ name: string; text: string }[]>([]);
@@ -330,12 +358,24 @@ export function StatementWorkbench() {
     total: number;
     label: string;
   } | null>(null);
-  const [statusNotice, setStatusNotice] = useState<string>(
-    () => resolveInitialBankPreset().notice
-  );
+  const [notice, setStatusNotice] = useState<string | { problem: string; sourceLine?: number } | { exported: string }>("");
+  const importFailed = typeof notice !== "string" && "problem" in notice;
+  const statusNotice = typeof notice === "string" ? notice : importFailed ? notice.problem : "";
+  const exportNotice = typeof notice !== "string" && "exported" in notice ? notice.exported : "";
+  const reportProblem = (problem: string) => setStatusNotice({ problem });
+  const editSource = () => {
+    const field = document.querySelector<HTMLTextAreaElement>("#raw-statement-stream");
+    if (!field) return;
+    field.focus();
+    if (!importFailed || !notice.sourceLine) return;
+    const lines = field.value.split("\n");
+    const index = notice.sourceLine - 1;
+    const offset = lines.slice(0, index).reduce((n, row) => n + row.length + 1, 0);
+    field.setSelectionRange(offset, offset + lines[index].length);
+  };
   const [copiedJson, setCopiedJson] = useState(false);
   const [navDark, setNavDark] = useState(false);
-  const [recentLedgers, setRecentLedgers] = useState<RecentLedgerItem[]>(() => {
+  const [storedLedgers, setRecentLedgers] = useState<RecentLedgerItem[]>(() => {
     if (typeof window === "undefined") return [];
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY_RECENT);
@@ -346,6 +386,7 @@ export function StatementWorkbench() {
       return [];
     }
   });
+  const recentLedgers = hydrated ? storedLedgers : [];
   const [pilotLeadEmail, setPilotLeadEmail] = useState("");
   const [pilotLeadBank, setPilotLeadBank] = useState("");
   const [pilotSampleFile, setPilotSampleFile] = useState<{
@@ -356,6 +397,7 @@ export function StatementWorkbench() {
   const [pilotLeadMsg, setPilotLeadMsg] = useState("");
 
   function persistRecentLedger(res: ExtractionResult, rawStream: string) {
+    if (!rememberLedger) return;
     try {
       const keyId = `${res.institution}-${res.accountOrInvoiceNumber}-${res.statementPeriod}`
         .toLowerCase()
@@ -382,6 +424,7 @@ export function StatementWorkbench() {
   }
 
   function handleClearRecentLedgers() {
+    setRememberLedger(false);
     setRecentLedgers([]);
     try {
       window.localStorage.removeItem(STORAGE_KEY_RECENT);
@@ -400,16 +443,16 @@ export function StatementWorkbench() {
       if (lower.endsWith(".pdf")) {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const { extractTextFromPdfBytes } = await import("@/lib/client-pdf");
-        const { text, pages } = await extractTextFromPdfBytes(bytes);
+        const { text, pages, unreadablePages } = await extractTextFromPdfBytes(bytes);
         setPilotSampleFile({
           name: `${file.name} (${pages}p)`,
           snippet:
-            text.trim().length > 20
+            !unreadablePages.length && text.trim().length > 20
               ? text.slice(0, 14000)
               : `[Scanned image PDF: ${pages} page(s), ${Math.round(file.size / 1024)}KB]`,
         });
-      } else {
-        const text = await file.text();
+      } else if (/\.(txt|csv|tsv)$/.test(lower)) {
+        const text = await file.text().catch(() => "");
         setPilotSampleFile({
           name: file.name,
           snippet: text.slice(0, 14000),
@@ -476,10 +519,7 @@ export function StatementWorkbench() {
         setPilotLeadMsg(data.error || "Could not submit right now. Email hello@statementflow.win directly.");
         return;
       }
-      setPilotLeadMsg(
-        data.message ||
-          "Check your inbox! Reply with 1 redacted PDF for your free 4h QBO/Xero proof."
-      );
+      setPilotLeadMsg("Request received. Check your inbox and share only redacted or synthetic examples.");
       setPilotLeadEmail("");
       setPilotLeadBank("");
       setPilotSampleFile(null);
@@ -491,10 +531,26 @@ export function StatementWorkbench() {
   }
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searchField = useRef<HTMLInputElement>(null);
+  const firstMerchant = useRef<HTMLTextAreaElement>(null);
+  const addRow = useRef<HTMLButtonElement>(null);
   const pressVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // 承接 /convert/[slug] 银行专页首屏本地直传过来的 PDF 文本流与扫描件标记，无缝回填进工作台
   useEffect(() => {
+    // Resolve bank links after hydration; never load a sample over a pending file.
+    let bankSlug = new URLSearchParams(window.location.search).get("bank");
+    try {
+      const remembered = window.sessionStorage.getItem("sf_workspace_bank_v1");
+      if (remembered) {
+        window.sessionStorage.removeItem("sf_workspace_bank_v1");
+        if (!bankSlug) bankSlug = remembered;
+      }
+    } catch {
+      // ignore
+    }
+    const bank = bankSlug && findPseoBankBySlug(bankSlug);
+    if (bank) queueMicrotask(() => setSelectedSampleId(bank.recommendedSampleId));
     try {
       const rawPending = window.sessionStorage.getItem("sf_pending_upload_v1");
       if (!rawPending) return;
@@ -521,21 +577,26 @@ export function StatementWorkbench() {
             fname,
             "heuristic_fallback"
           );
-          if (instantLocal.transactions.length > 0) {
+          if (instantLocal.transactions.length > 0 && (parsed.batchParts?.length ?? 0) < 2) {
+            setLedgerReady(true);
             setExtraction(instantLocal);
             setStatusNotice(
-              `Parsed ${instantLocal.transactions.length} rows locally from ${fname} in ${instantLocal.meta.latencyMs}ms (0 bytes uploaded).`
+              `Read ${instantLocal.transactions.length} rows on this device. No document uploaded.`
             );
+          } else if (instantLocal.sourceLine && (parsed.batchParts?.length ?? 0) < 2) {
+            setLedgerReady(false);
+            setStatusNotice({ problem: `${instantLocal.meta.warnings[0]} Nothing was uploaded.`, sourceLine: instantLocal.sourceLine });
           } else {
-            setEngineMode("cloud_ai");
+            setLedgerReady(false);
             setStatusNotice(
-              `Loaded ${fname} from bank converter — click "Run Extraction" to run Cloud AI Deep Parse.`
+              `Loaded ${fname}. Review the source and choose how to extract it.`
             );
           }
         } else if (parsed.isScanned || parsed.fileName) {
           setInputMode("upload");
           setUploadedFileName(fname);
-          setEngineMode("cloud_ai");
+          setLedgerReady(false);
+          setCustomRawText("");
           setStatusNotice(
             `Detected scanned/image statement (${fname}) with no embedded text layer — drop ${fname} directly into the uploader below to run Vision AI OCR.`
           );
@@ -580,7 +641,7 @@ export function StatementWorkbench() {
             setBilling(next);
             localStorage.setItem(STORAGE_KEY_BILLING, JSON.stringify(next));
             setStatusNotice(
-              `License restored (${data.plan.toUpperCase()}) for ${data.email || "your workspace"} — unlimited conversions unlocked.`
+              `License restored (active) for ${data.email || "your workspace"} — unlimited conversions unlocked.`
             );
             params.delete("restore_token");
             const qs = params.toString();
@@ -641,7 +702,7 @@ export function StatementWorkbench() {
                 return next;
               });
               setStatusNotice(
-                `Payment verified via Creem.io — ${unlockedPlan.toUpperCase()} license is now active.`
+                `Payment verified via Creem.io — your license is now active.`
               );
               try {
                 const w = window as Window & { lpConvert?: (ev: string, val: number) => void };
@@ -734,13 +795,13 @@ export function StatementWorkbench() {
     }
 
     const handleScroll = () => {
-      setNavDark(window.scrollY > 420);
+      const bottom = document.getElementById("workbench")?.getBoundingClientRect().bottom;
+      setNavDark(bottom !== undefined && bottom <= 64);
     };
     handleScroll();
     window.addEventListener("scroll", handleScroll, { passive: true });
     trackFunnelEvent("page_view", {
       path: window.location.pathname,
-      ref: (document.referrer || "direct").slice(0, 100),
     });
 
     return () => {
@@ -759,8 +820,8 @@ export function StatementWorkbench() {
     }
     setStatusNotice(
       next.provider === "openai_compatible"
-        ? `Live LLM mode enabled (${next.model}).`
-        : "Keyless Demo Mode active."
+        ? `Custom model selected: ${next.model}.`
+        : "Managed cloud selected. Local extraction remains available."
     );
   }
 
@@ -785,15 +846,50 @@ export function StatementWorkbench() {
     }
     setCheckoutReason("");
     setStatusNotice(
-      `${plan === "business" ? "Accounting Firm" : "StatementFlow Pro"} license activated for ${email}. Unlimited extractions & QBO/Xero/Excel exports unlocked.`
+      `${plan === "business" ? "Accounting Firm" : "StatementFlow"} license activated for ${email}. Full Excel, QuickBooks and Xero exports unlocked.`
     );
   }
 
   // 切换预设样本
+  function focusWorkbench(targetId: string) {
+    const target = document.getElementById(targetId);
+    target?.focus({ preventScroll: true });
+    const desktop = window.matchMedia("(min-width: 1024px)").matches;
+    (desktop ? document.getElementById("workbench") : target)?.scrollIntoView();
+  }
+
+  useEffect(() => {
+    if (!ledgerReady && !importFailed) return;
+    // Leave focus alone if the user moved away during a cloud run.
+    const active = document.activeElement;
+    if (active !== document.body && !active?.closest("#workbench")) return;
+    const target = document.getElementById(importFailed ? "import-status" : "review-result");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
+  }, [ledgerReady, importFailed]);
+
+  function clearFilters() {
+    setSearchQuery("");
+    setCategoryFilter("ALL");
+    searchField.current?.focus();
+  }
+
+  function openSample(sampleId: string) {
+    if (isExtracting) return;
+    handleSelectSample(sampleId);
+    focusWorkbench("ledger-review");
+  }
+
   function handleSelectSample(sampleId: string) {
     const preset = SAMPLE_PRESETS.find((s) => s.id === sampleId);
-    if (!preset) return;
+    if (!preset || isExtracting) return;
+    inputRevision.current++;
+    setEngineMode("local_zero_upload");
+    setUploadedPageImages([]);
+    setLedgerReady(true);
     trackFunnelEvent("sample_try", { sampleId });
+    setSearchQuery("");
+    setCategoryFilter("ALL");
     setSelectedSampleId(sampleId);
     setInputMode("sample");
     setCustomRawText(preset.rawPreviewText);
@@ -804,18 +900,26 @@ export function StatementWorkbench() {
       ...preset.result,
       meta: {
         modeUsed: "demo_sample",
-        providerName: "Verified Preset",
+        providerName: "Synthetic sample",
         modelName: "Deterministic Ledger Engine",
-        latencyMs: 34,
+        latencyMs: 0,
         warnings: [],
       },
     });
-    setStatusNotice(`Loaded verified sample: ${preset.name}`);
+    setStatusNotice("");
   }
 
   // 处理本地单文件或多文件批量上传 (.pdf, .csv, .txt)，全部在浏览器端 100% 本地提取
   async function processUploadedFiles(fileList: File[]) {
-    if (fileList.length === 0) return;
+    if (fileList.length === 0 || isExtracting) return;
+    const revision = ++inputRevision.current;
+    focusWorkbench("statement-source");
+    setLedgerReady(false);
+    setEngineMode("local_zero_upload");
+    setBatchFiles([]);
+    setCustomRawText("");
+    setCategoryFilter("ALL");
+    setSearchQuery("");
     trackFunnelEvent("pdf_upload", { count: fileList.length });
 
     const batchLabel =
@@ -828,7 +932,7 @@ export function StatementWorkbench() {
     setUploadedPageImages([]);
 
     setStatusNotice(
-      `Parsing ${fileList.length} statement file(s) 100% locally in your browser...`
+      "Reading files in your browser…"
     );
 
     const combinedChunks: string[] = [];
@@ -837,28 +941,38 @@ export function StatementWorkbench() {
     let totalPages = 0;
     let parsedCount = 0;
     let failedCount = 0;
+    let scanNotice = "";
 
+    if (fileList.length > 12 || fileList.some(file => !file.size)) {
+      reportProblem("Nothing imported. Select up to 12 non-empty files.");
+      return;
+    }
     for (const file of fileList) {
+      if (revision !== inputRevision.current) return;
       const lower = file.name.toLowerCase();
       if (lower.endsWith(".pdf")) {
         try {
           const buffer = await file.arrayBuffer();
           const bytes = new Uint8Array(buffer);
-          const { extractTextFromPdfBytes, renderPdfPagesToJpegDataUrls } =
+          const { extractTextFromPdfBytes, renderPdfPagesToJpegDataUrls, missingPageNotice } =
             await import("@/lib/client-pdf");
-          const { text, pages } = await extractTextFromPdfBytes(bytes);
-          if (text.trim().length > 20) {
+          const { text, pages, textPages, unreadablePages } = await extractTextFromPdfBytes(bytes.slice());
+          if (textPages === pages && text.trim().length > 20) {
             combinedChunks.push(`=== FILE: ${file.name} ===\n${text}`);
             parsedEntries.push({ name: file.name, text });
             totalPages += pages;
             parsedCount += 1;
           } else {
-            // 扫描版图片 PDF：自动渲染前 4 页为 JPEG 供视觉 AI OCR 精准识表
+            if (fileList.length === 1) scanNotice = missingPageNotice(unreadablePages);
+            if (pages > 4 - scannedImages.length) {
+              if (revision === inputRevision.current) reportProblem(scanNotice + "Split scans into groups of up to 4 pages. No partial statement was imported.");
+              return;
+            }
             const imgs = await renderPdfPagesToJpegDataUrls(
               bytes,
               Math.max(1, 4 - scannedImages.length)
             );
-            if (imgs.length > 0) {
+            if (imgs.length === pages && pages > 0) {
               scannedImages.push(...imgs);
               totalPages += imgs.length;
               parsedCount += 1;
@@ -885,8 +999,8 @@ export function StatementWorkbench() {
         } catch {
           failedCount += 1;
         }
-      } else {
-        const text = await file.text();
+      } else if (/\.(txt|csv|tsv)$/.test(lower)) {
+        const text = await file.text().catch(() => "");
         if (text.trim().length > 0) {
           combinedChunks.push(`=== FILE: ${file.name} ===\n${text}`);
           parsedEntries.push({ name: file.name, text });
@@ -896,8 +1010,13 @@ export function StatementWorkbench() {
       }
     }
 
+    if (revision !== inputRevision.current) return;
+    if (failedCount || parsedCount !== fileList.length || (scannedImages.length && combinedChunks.length)) {
+      reportProblem("Nothing imported. Separate scans (up to 4 pages) from text files. Check for empty, unreadable or unsupported files.");
+      return;
+    }
     if (combinedChunks.length > 0) {
-      setCustomRawText(combinedChunks.join("\n\n"));
+      setCustomRawText(parsedEntries.length === 1 ? parsedEntries[0].text : combinedChunks.join("\n\n"));
       setBatchFiles(parsedEntries);
       setUploadedPageImages([]);
       trackFunnelEvent("upload_files", {
@@ -905,14 +1024,10 @@ export function StatementWorkbench() {
         pages: totalPages,
         mode: "text",
       });
-      const warnSuffix =
-        failedCount > 0
-          ? ` (${failedCount} file(s) could not be read).`
-          : "";
       setStatusNotice(
         parsedEntries.length > 1
-          ? `Ready to merge ${parsedEntries.length} statements (${totalPages} pages) into 1 chronological ledger. Click "Run Extraction" to start chunked reconciliation.${warnSuffix}`
-          : `Parsed ${parsedCount} file(s) (${totalPages} total page(s)) locally in browser. Click "Run Extraction" to reconcile.${warnSuffix}`
+          ? `Merging ${parsedEntries.length} files requires Cloud AI OCR. Local mode reads one statement.`
+          : `Text ready · ${totalPages} ${totalPages === 1 ? "page" : "pages"}`
       );
     } else if (scannedImages.length > 0) {
       setCustomRawText("");
@@ -924,12 +1039,12 @@ export function StatementWorkbench() {
         mode: "vision_ocr",
       });
       setStatusNotice(
-        `Detected scanned PDF / image (${scannedImages.length} page(s) ready for Vision AI OCR). Click "Run Extraction" to parse and reconcile.`
+        `${scanNotice}Scan ready · ${scannedImages.length} ${scannedImages.length === 1 ? "page" : "pages"}. Nothing uploaded. Select Cloud AI OCR to process the full scan.`
       );
     } else {
       setCustomRawText("");
       setUploadedPageImages([]);
-      setStatusNotice(
+      reportProblem(
         `No selectable text or readable images found in the uploaded file(s). Please ensure PDFs are not password-protected.`
       );
     }
@@ -937,8 +1052,8 @@ export function StatementWorkbench() {
 
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const fileList = Array.from(e.target.files || []);
-    await processUploadedFiles(fileList);
     e.target.value = "";
+    await processUploadedFiles(fileList);
   }
 
   async function handleWorkbenchDrop(e: React.DragEvent<HTMLElement>) {
@@ -972,50 +1087,62 @@ export function StatementWorkbench() {
 
   // 执行提取与对账：支持「真 100% 浏览器本地 0 网络请求」与「零留存分块云端 AI 深度解析」双引擎
   async function handleRunExtraction() {
+    if (isExtracting) return;
+    if (inputMode !== "sample" && !customRawText.trim() && !uploadedPageImages.length) {
+      reportProblem("Choose a statement or paste its text first.");
+      return;
+    }
     if (inputMode === "sample") {
       const preset = findSampleById(selectedSampleId) || SAMPLE_PRESETS[0];
       setExtraction({
         ...preset.result,
         meta: {
           modeUsed: "demo_sample",
-          providerName: "Verified Preset (0 Network)",
+          providerName: "Synthetic sample",
           modelName: "Deterministic Ledger Engine",
-          latencyMs: 14,
+          latencyMs: 0,
           warnings: [],
         },
       });
-      setStatusNotice(`Verified sample reconciled in 14ms with $0.00 drift.`);
+      setStatusNotice("");
       return;
     }
 
-    const usePureLocalEngine =
-      engineMode === "local_zero_upload" &&
-      aiConfig.provider !== "openai_compatible" &&
-      uploadedPageImages.length === 0 &&
-      !(inputMode === "upload" && batchFiles.length > 1);
-
-    if (usePureLocalEngine) {
+    setLedgerReady(false);
+    setSearchQuery("");
+    setCategoryFilter("ALL");
+    if (engineMode === "local_zero_upload") {
+      if (uploadedPageImages.length || batchFiles.length > 1) {
+        reportProblem("Local mode reads one text statement. Use a single text file, or select Cloud AI OCR to send this batch or scan for processing.");
+        return;
+      }
       const localRes = parseDocumentHeuristically(
         customRawText,
         uploadedFileName || "statement.pdf",
         "heuristic_fallback"
       );
       if (localRes.transactions.length > 0) {
+        setLedgerReady(true);
         setExtraction(localRes);
         persistRecentLedger(localRes, customRawText);
         trackFunnelEvent("extract_local_zero_upload", {
           txCount: localRes.transactions.length,
-          balanced: localRes.reconciliation.isBalanced,
+          balanced: !localRes.meta.warnings.includes(INFERRED_BALANCE) && localRes.reconciliation.isBalanced,
         });
         setStatusNotice(
-          `Parsed ${localRes.transactions.length} rows 100% locally in ${localRes.meta.latencyMs}ms (0 bytes sent over network).`
+          "Processed on this device. Nothing uploaded."
         );
         return;
       }
       // 本地规则对特殊多栏排版未识别出行时，不塞假数据，诚实提示切换云端 AI 深度解析
-      setStatusNotice(
-        "This PDF uses a complex multi-column layout — switched to Cloud AI Deep Parse automatically for exact extraction..."
+      if (localRes.sourceLine) {
+        setStatusNotice({ problem: `${localRes.meta.warnings[0]} Nothing was uploaded.`, sourceLine: localRes.sourceLine });
+        return;
+      }
+      reportProblem(
+        "No transaction rows found. Nothing was uploaded. Check that each row has a valid date and amount, then run extraction again."
       );
+      return;
     }
 
     if (billing.plan === "free" && aiConfig.provider !== "openai_compatible") {
@@ -1025,7 +1152,7 @@ export function StatementWorkbench() {
           files: batchFiles.length,
         });
         setCheckoutReason(
-          `Multi-PDF Batch Merge (${batchFiles.length} statements → 1 chronological reconciled ledger) is a StatementFlow Pro feature — unlock forever for $29 once.`
+          `Merging ${batchFiles.length} statements sends their text to the cloud. Use the $29 license or your own compatible provider key.`
         );
         setCheckoutPlan("pro");
         return;
@@ -1036,7 +1163,7 @@ export function StatementWorkbench() {
           pages: uploadedPageImages.length,
         });
         setCheckoutReason(
-          `Scanned PDF & Image Vision AI OCR (${uploadedPageImages.length} page(s) ready) requires StatementFlow Pro — unlock unlimited Vision OCR forever for $29 once.`
+          `Cloud OCR sends ${uploadedPageImages.length} page image(s) for processing. Use the $29 license or your own compatible provider key.`
         );
         setCheckoutPlan("pro");
         return;
@@ -1047,7 +1174,7 @@ export function StatementWorkbench() {
           creditsUsed: billing.creditsUsed,
         });
         setCheckoutReason(
-          "You've used your 2 free Cloud AI runs. Local Zero-Upload mode stays free, or unlock unlimited Cloud AI, batch merge & QuickBooks/Xero exports forever for $29 once."
+          "You’ve used both free cloud previews. Continue locally for free, use your own compatible provider key or unlock full exports and cloud access for $29 once."
         );
         setCheckoutPlan("pro");
         return;
@@ -1069,7 +1196,7 @@ export function StatementWorkbench() {
     setStatusNotice("");
     setExtractProgress(
       effectiveBatch && effectiveBatch.length > 1
-        ? { current: 0, total: effectiveBatch.length, label: "Running parallel chunked extraction (anti-timeout)..." }
+        ? { current: 0, total: effectiveBatch.length, label: "Preparing statements…" }
         : { current: 1, total: 1, label: `Extracting ${uploadedFileName || "statement"}...` }
     );
 
@@ -1117,12 +1244,7 @@ export function StatementWorkbench() {
           );
         }
         if (res.status === 402) {
-          const errData = (await res.json().catch(() => ({}))) as {
-            error?: string;
-          };
-          const msg =
-            errData.error ||
-            "Free extraction limit reached — unlock StatementFlow Pro ($29 once) for unlimited conversions.";
+          const msg = "This cloud request requires a paid license or a compatible provider key. Local text extraction remains free.";
           trackFunnelEvent("paywall_hit", { gate: "server_402" });
           setCheckoutReason(msg);
           setCheckoutPlan("pro");
@@ -1182,6 +1304,9 @@ export function StatementWorkbench() {
             label: `Merged ${completed} / ${effectiveBatch.length} chunk(s)...`,
           });
         }
+        if (chunkResults.some(chunk => !chunk.transactions.length || chunk.currency !== chunkResults[0].currency || chunk.documentType !== chunkResults[0].documentType)) {
+          throw new Error("Cannot combine empty results, different currencies or mixed document types. Review each statement separately.");
+        }
         const mergedTx: TransactionItem[] = chunkResults
           .flatMap((cr, cIdx) =>
             cr.transactions.map((tx, tIdx) => ({
@@ -1209,6 +1334,7 @@ export function StatementWorkbench() {
           reconciliation: mergedRec,
           meta: {
             ...first.meta,
+            warnings: [...new Set(chunkResults.flatMap(chunk => chunk.meta.warnings || []))],
             latencyMs: totalLatency,
             providerName: `${first.meta.providerName} · ${chunkResults.length}-File Merge`,
           },
@@ -1222,10 +1348,15 @@ export function StatementWorkbench() {
         );
       }
 
+      if (!result.transactions.length) {
+        reportProblem("No rows found. Check the original statement before trying again.");
+        return;
+      }
+      setLedgerReady(true);
       setExtraction(result);
       persistRecentLedger(result, customRawText);
       trackFunnelEvent(
-        result.reconciliation.isBalanced
+        result.meta.warnings?.includes(INFERRED_BALANCE) ? "extract_review" : result.reconciliation.isBalanced
           ? "extract_balanced"
           : "extract_unbalanced",
         {
@@ -1252,10 +1383,10 @@ export function StatementWorkbench() {
       }
 
       setStatusNotice(
-        `Extracted ${result.transactions.length} rows in ${result.meta.latencyMs}ms via ${result.meta.providerName}.`
+        "Processed with Cloud AI OCR."
       );
     } catch (err) {
-      setStatusNotice(
+      reportProblem(
         err instanceof Error
           ? err.message
           : "Extraction timed out. Please verify your input and retry."
@@ -1271,6 +1402,7 @@ export function StatementWorkbench() {
     field: "openingBalance" | "closingBalance",
     value: number
   ): void {
+    if (exportNotice) setStatusNotice("");
     setExtraction((prev) => {
       const nextOpening =
         field === "openingBalance" ? value : prev.reconciliation.openingBalance;
@@ -1294,6 +1426,13 @@ export function StatementWorkbench() {
     id: string,
     patch: Partial<TransactionItem>
   ): void {
+    if (exportNotice) setStatusNotice("");
+    if (filtering) {
+      // An edit can remove the focused row from the current results.
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) searchField.current?.focus();
+      });
+    }
     setExtraction((prev) => {
       const nextTx = prev.transactions.map((tx) =>
         tx.id === id ? { ...tx, ...patch } : tx
@@ -1324,6 +1463,13 @@ export function StatementWorkbench() {
       amount: 0,
       confidence: 1,
     };
+    setSearchQuery("");
+    setCategoryFilter("ALL");
+    requestAnimationFrame(() => {
+      firstMerchant.current?.focus();
+      firstMerchant.current?.select();
+    });
+    if (exportNotice) setStatusNotice("");
     setExtraction((prev) => {
       const nextTx = [newItem, ...prev.transactions];
       return {
@@ -1340,55 +1486,9 @@ export function StatementWorkbench() {
     });
   }
 
-  function handleAutoBalanceRow() {
-    const diff = extraction.reconciliation.discrepancy;
-    if (Math.abs(diff) < 0.005) return;
-    const amount = Math.round(Math.abs(diff) * 100) / 100;
-    const latestDate = extraction.transactions[0]?.date || "2026-10-30";
-    // 同时验算 credit / debit 两个方向，自动选取能令复式恒等式差额归零的方向（兼容银行对账单与发票模式）
-    const makeEntry = (type: "credit" | "debit"): TransactionItem => ({
-      id: `reconcile-${Date.now()}`,
-      date: latestDate,
-      merchant: "Reconciliation Balancing Entry",
-      description: `Auto-balance adjustment (${type === "debit" ? "-" : "+"}${amount.toFixed(2)})`,
-      category: "Office & Operations",
-      type,
-      amount,
-      confidence: 1,
-    });
-    const creditEntry = makeEntry("credit");
-    const debitEntry = makeEntry("debit");
-    const recCredit = computeReconciliation(
-      extraction.reconciliation.openingBalance,
-      extraction.reconciliation.closingBalance,
-      [creditEntry, ...extraction.transactions],
-      extraction.documentType
-    );
-    const recDebit = computeReconciliation(
-      extraction.reconciliation.openingBalance,
-      extraction.reconciliation.closingBalance,
-      [debitEntry, ...extraction.transactions],
-      extraction.documentType
-    );
-    const useCredit =
-      Math.abs(recCredit.discrepancy) <= Math.abs(recDebit.discrepancy);
-    const chosenEntry = useCredit ? creditEntry : debitEntry;
-    const chosenRec = useCredit ? recCredit : recDebit;
-
-    setExtraction((prev) => {
-      const nextState: ExtractionResult = {
-        ...prev,
-        meta: { ...prev.meta, modeUsed: "heuristic_fallback" },
-        transactions: [chosenEntry, ...prev.transactions],
-        reconciliation: chosenRec,
-      };
-      persistRecentLedger(nextState, customRawText);
-      return nextState;
-    });
-    setStatusNotice(`Added balancing entry (${amount.toFixed(2)}) — ledger reconciled to 0.00.`);
-  }
-
   function handleDeleteTransactionRow(id: string) {
+    addRow.current?.focus();
+    if (exportNotice) setStatusNotice("");
     setExtraction((prev) => {
       const nextTx = prev.transactions.filter((tx) => tx.id !== id);
       return {
@@ -1431,9 +1531,27 @@ export function StatementWorkbench() {
       txCount: extraction.transactions.length,
     });
     setCheckoutReason(
-      `Your ${extraction.transactions.length}-row ${extraction.institution} ledger is reconciled! Unlock full ${formatLabel}, QuickBooks, Xero & Multi-Sheet Audit Excel exports + unlimited PDFs forever for $29 once.`
+      `Your ${extraction.transactions.length}-row ${extraction.institution} ledger is ready for review. Unlock ${formatLabel} and full Excel and CSV exports for $29 once.`
     );
     setCheckoutPlan("pro");
+  }
+
+  function requestDownload(
+    build: () => string | Uint8Array,
+    fileName: string,
+    mimeType: string,
+    label: string
+  ) {
+    try {
+      const result = triggerBrowserDownload(build(), fileName, mimeType);
+      setStatusNotice({
+        exported: result === "cancelled"
+          ? "Download cancelled. Try again when ready."
+          : `Download requested · Check your browser’s downloads for the ${label}.`,
+      });
+    } catch {
+      setStatusNotice({ exported: "Could not start the download. Please try again." });
+    }
   }
 
   function handleExportCsv() {
@@ -1454,24 +1572,21 @@ export function StatementWorkbench() {
         ...extraction,
         transactions: extraction.transactions.slice(0, 5),
       };
-      const csv = buildCsvContent(previewExtraction);
-      triggerBrowserDownload(
-        csv,
+      requestDownload(
+        () => buildCsvContent(previewExtraction),
         `StatementFlow_5RowPreview_${safeName}.csv`,
-        "text/csv;charset=utf-8;"
-      );
-      setStatusNotice(
-        `Exported 5-row CSV preview (${extraction.transactions.length} total rows verified above). Unlock full ${extraction.transactions.length}-row CSV, QuickBooks, Xero & Multi-Sheet Excel for $29 once.`
+        "text/csv;charset=utf-8;",
+        "5-row CSV preview"
       );
       return;
     }
 
     trackFunnelEvent("export_csv", { txCount: extraction.transactions.length });
-    const csv = buildCsvContent(extraction);
-    triggerBrowserDownload(
-      csv,
+    requestDownload(
+      () => buildCsvContent(extraction),
       `StatementFlow_${safeName}.csv`,
-      "text/csv;charset=utf-8;"
+      "text/csv;charset=utf-8;",
+      "CSV file"
     );
   }
 
@@ -1483,15 +1598,15 @@ export function StatementWorkbench() {
     trackFunnelEvent("export_excel", {
       txCount: extraction.transactions.length,
     });
-    const xlsxBytes = buildExcelXlsxBytes(extraction);
     const safeName =
       extraction.accountOrInvoiceNumber
         .replace(/[^a-zA-Z0-9-]+/g, "_")
         .replace(/^_+|_+$/g, "") || "statement";
-    triggerBrowserDownload(
-      xlsxBytes,
+    requestDownload(
+      () => buildExcelXlsxBytes(extraction),
       `StatementFlow_${safeName}.xlsx`,
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "Excel workbook"
     );
   }
 
@@ -1503,15 +1618,15 @@ export function StatementWorkbench() {
     trackFunnelEvent("export_quickbooks", {
       txCount: extraction.transactions.length,
     });
-    const csv = buildQuickBooksCsvContent(extraction);
     const safeName =
       extraction.accountOrInvoiceNumber
         .replace(/[^a-zA-Z0-9-]+/g, "_")
         .replace(/^_+|_+$/g, "") || "statement";
-    triggerBrowserDownload(
-      csv,
+    requestDownload(
+      () => buildQuickBooksCsvContent(extraction),
       `StatementFlow_QuickBooks_${safeName}.csv`,
-      "text/csv;charset=utf-8;"
+      "text/csv;charset=utf-8;",
+      "QuickBooks CSV"
     );
   }
 
@@ -1521,15 +1636,15 @@ export function StatementWorkbench() {
       return;
     }
     trackFunnelEvent("export_xero", { txCount: extraction.transactions.length });
-    const csv = buildXeroCsvContent(extraction);
     const safeName =
       extraction.accountOrInvoiceNumber
         .replace(/[^a-zA-Z0-9-]+/g, "_")
         .replace(/^_+|_+$/g, "") || "statement";
-    triggerBrowserDownload(
-      csv,
+    requestDownload(
+      () => buildXeroCsvContent(extraction),
       `StatementFlow_Xero_${safeName}.csv`,
-      "text/csv;charset=utf-8;"
+      "text/csv;charset=utf-8;",
+      "Xero CSV"
     );
   }
 
@@ -1538,15 +1653,15 @@ export function StatementWorkbench() {
       openCustomExportPaywall("Structured Audit JSON", "json");
       return;
     }
-    const json = JSON.stringify(extraction, null, 2);
     const safeName =
       extraction.accountOrInvoiceNumber
         .replace(/[^a-zA-Z0-9-]+/g, "_")
         .replace(/^_+|_+$/g, "") || "statement";
-    triggerBrowserDownload(
-      json,
+    requestDownload(
+      () => JSON.stringify(extraction, null, 2),
       `StatementFlow_${safeName}.json`,
-      "application/json"
+      "application/json",
+      "JSON file"
     );
   }
 
@@ -1557,14 +1672,118 @@ export function StatementWorkbench() {
     }
     try {
       await navigator.clipboard.writeText(JSON.stringify(extraction, null, 2));
+      setStatusNotice({ exported: "JSON copied to clipboard." });
       setCopiedJson(true);
       setTimeout(() => setCopiedJson(false), 1800);
     } catch {
-      // ignore
+      setStatusNotice({ exported: "Clipboard unavailable. Download the JSON file instead." });
     }
   }
 
   const rec = extraction.reconciliation;
+  const inferred = extraction.meta.warnings?.includes(INFERRED_BALANCE);
+  const rowCount = extraction.transactions.length;
+  const reportState = !rowCount || inferred ? "estimate" : rec.isBalanced ? "match" : "difference";
+  const showPreview = !ledgerReady && !isExtracting && !statusNotice && !customRawText.trim() && inputMode === "paste";
+  const preparing = !ledgerReady && !showPreview;
+  const needsCloud = uploadedPageImages.length > 0 || batchFiles.length > 1;
+  const localMode = engineMode === "local_zero_upload";
+  const canRun = !isExtracting && !(localMode && needsCloud) && Boolean(customRawText.trim() || uploadedPageImages.length);
+  const csvPreview = isCustomUnpaid && rowCount > 5;
+  const filtering = searchQuery.trim() !== "" || categoryFilter !== "ALL";
+  const visibleCount = isCustomUnpaid ? Math.min(5, filteredTransactions.length) : filteredTransactions.length;
+  const rowSummary = filtering && visibleCount < filteredTransactions.length
+    ? `${visibleCount} of ${filteredTransactions.length} matches`
+    : `${visibleCount < rowCount ? `${visibleCount} of ` : ""}${rowCount} ${rowCount === 1 ? "row" : "rows"}`;
+  const statement = extraction.documentType === "bank_statement";
+  const amountLabel = (value: number) => formatMoney(value, extraction.currency);
+  const wideTotals = [rec.openingBalance, rec.closingBalance, rec.totalCredits, rec.totalDebits]
+    .some(value => amountLabel(value).length > 11);
+  const localHistoryLabel = (institution: string) =>
+    institution === "Browser-Local Deterministic Parser" ? "Local statement" : institution;
+
+  const csvButton = (
+    <button type="button" disabled={!rowCount} onClick={handleExportCsv}
+      className={`sf-btn ${csvPreview ? "sf-primary" : ""}`}>
+      <Download className="size-4" />
+      {csvPreview ? "CSV preview" : "CSV"}
+    </button>
+  );
+
+  const engineControls = (
+    <div className="mt-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div role="group" aria-label="Extraction mode" className="sf-switch inline-flex rounded-xl p-1 text-sm">
+          <button type="button" disabled={isExtracting} aria-pressed={localMode}
+            onClick={() => setEngineMode("local_zero_upload")}>Local</button>
+          <button type="button" disabled={isExtracting} aria-pressed={!localMode}
+            onClick={() => setEngineMode("cloud_ai")}>Cloud AI OCR</button>
+        </div>
+        {!localMode && billing.plan === "free" && aiConfig.provider !== "openai_compatible" && (
+          <span className="text-xs text-slate-600">Cloud runs: {billing.creditsUsed}/{billing.creditsLimit}</span>
+        )}
+      </div>
+      {inputMode !== "sample" && (localMode ? (
+        !ledgerReady && !needsCloud && (
+          <p className="mt-3 flex items-start gap-2 text-sm text-slate-600">
+            <ShieldCheck className="mt-0.5 size-4 shrink-0" />
+            Local reads one text statement on this device. Scans and batches need Cloud AI OCR.
+          </p>
+        )
+      ) : (
+        <p role="status" className="mt-3 text-sm text-amber-800">Running Cloud AI sends your text or page images to the extraction service and model provider. Only send files you have permission to share.</p>
+      ))}
+      {extractProgress && (
+        <div className="mt-3 rounded-lg border border-slate-200 bg-white p-3">
+          <div className="flex items-center justify-between text-xs font-mono text-slate-700">
+            <span className="truncate">{extractProgress.label}</span>
+            <span className="tabular-nums">
+              {Math.round(
+                (extractProgress.current / Math.max(1, extractProgress.total)) *
+                  100
+              )}
+              %
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="h-full rounded-full bg-[#3b82f6] transition-all duration-300"
+              style={{
+                width: `${Math.max(
+                  12,
+                  Math.round(
+                    (extractProgress.current /
+                      Math.max(1, extractProgress.total)) *
+                      100
+                  )
+                )}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const runControls = (
+    <>
+      <label className="mt-4 flex cursor-pointer items-start gap-2 text-[13px] text-slate-700">
+        <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-slate-900" checked={rememberLedger}
+          disabled={isExtracting} onChange={e => setRememberLedger(e.target.checked)} />
+        Save future results and source text on this device
+      </label>
+      <button type="button" disabled={!canRun} onClick={handleRunExtraction}
+        className={`sf-btn mt-4 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-60 ${ledgerReady ? "border border-slate-200 bg-white" : "sf-primary"}`}>
+        {isExtracting ? <RefreshCw className="size-4 animate-spin" /> : ledgerReady ? <RotateCcw className="size-4" /> : <ScanLine className="size-4" />}
+        {isExtracting
+          ? extractProgress && extractProgress.total > 1
+            ? `Merging ${extractProgress.current}/${extractProgress.total}…`
+            : "Extracting…"
+          : batchFiles.length > 1 ? `Merge ${batchFiles.length} files`
+          : inputMode === "sample" ? "Reset sample" : ledgerReady ? "Run again" : "Run Extraction"}
+      </button>
+    </>
+  );
 
   return (
     <div className="min-h-svh overflow-x-clip bg-[#f5f5f7] text-[#111215]">
@@ -1577,7 +1796,7 @@ export function StatementWorkbench() {
               : "sf-frosted-topbar text-[#111215]"
           }`}
         >
-          <div className="flex min-h-14 items-center justify-between gap-4 px-4 py-2 sm:px-5">
+          <div className="flex min-h-14 items-center justify-between gap-1 px-2 py-2 sm:gap-3 sm:px-5 lg:whitespace-nowrap">
             <a
               href="#top"
               className="inline-flex items-center gap-2.5 text-[15px] font-semibold tracking-tight"
@@ -1585,17 +1804,17 @@ export function StatementWorkbench() {
               <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-gradient-to-b from-[#0a74e6] to-[#0058b3] text-sm font-semibold text-white shadow-sm">
                 S
               </span>
-              <span>StatementFlow</span>
+              <span className="max-[380px]:sr-only">StatementFlow</span>
             </a>
 
             <nav
               aria-label="Primary Navigation"
-              className="hidden items-center gap-7 text-sm font-medium lg:flex"
+              className="hidden items-center gap-4 whitespace-nowrap text-sm font-medium lg:flex xl:gap-6"
             >
               <a href="#workbench" className="opacity-75 transition-opacity hover:opacity-100">
-                Live Studio
+                Workspace
               </a>
-              <a href="#how-it-works" className="opacity-75 transition-opacity hover:opacity-100">
+              <a href="#how-it-works" className="hidden xl:inline opacity-75 transition-opacity hover:opacity-100">
                 Verification
               </a>
               <a href="#pricing" className="opacity-75 transition-opacity hover:opacity-100">
@@ -1613,7 +1832,7 @@ export function StatementWorkbench() {
               >
                 OFX Converter
               </a>
-              <a href="#faq" className="opacity-75 transition-opacity hover:opacity-100">
+              <a href="#faq" className="hidden xl:inline opacity-75 transition-opacity hover:opacity-100">
                 FAQ
               </a>
               <a
@@ -1621,7 +1840,7 @@ export function StatementWorkbench() {
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={() => trackFunnelEvent("github_click")}
-                className="opacity-75 transition-opacity hover:opacity-100 inline-flex items-center gap-1"
+                className="opacity-75 transition-opacity hover:opacity-100 hidden xl:inline-flex items-center gap-1"
               >
                 <span>GitHub</span>
                 <ArrowUpRight className="size-3.5" />
@@ -1642,7 +1861,7 @@ export function StatementWorkbench() {
                 >
                   <RotateCcw className="size-3.5 text-[#0066cc]" />
                   <span className="hidden md:inline">Restore License</span>
-                  <span className="md:hidden">Restore</span>
+                  <span className="hidden min-[460px]:inline md:hidden">Restore</span>
                 </button>
               )}
 
@@ -1659,7 +1878,7 @@ export function StatementWorkbench() {
                 <Settings2 className="size-3.5 text-[#0066cc]" />
                 <span className="hidden sm:inline">
                   {aiConfig.provider === "openai_compatible"
-                    ? "BYOK Live"
+                    ? "Custom model"
                     : "AI Engine"}
                 </span>
               </button>
@@ -1676,14 +1895,14 @@ export function StatementWorkbench() {
                   }
                   void startDirectCheckout("pro", "topbar");
                 }}
-                className="sf-btn inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-[#0066cc] px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0058b3] disabled:opacity-60 cursor-pointer"
+                className="sf-btn inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-[#0066cc] px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white shadow-sm hover:bg-[#0058b3] disabled:opacity-60 cursor-pointer"
               >
                 <span>
                   {billing.plan === "free"
                     ? directCheckoutLoading === "pro"
                       ? "Opening..."
-                      : "Pro · $29"
-                    : `${billing.plan.toUpperCase()} Active`}
+                      : <><span className="max-sm:hidden">Full </span>Export · $29</>
+                    : "License active"}
                 </span>
                 <ArrowUpRight className="size-3.5" />
               </button>
@@ -1702,28 +1921,23 @@ export function StatementWorkbench() {
               <div className="lg:col-span-7">
                 <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-black/8 bg-white/75 px-3.5 py-1 text-xs font-semibold text-[#31343b] backdrop-blur-md">
                   <span className="size-2 rounded-full bg-emerald-500" />
-                  <span>100% Browser-Local PDF Parsing · Vision OCR · QuickBooks &amp; Xero Native</span>
+                  <span>Local parsing by default · Optional cloud OCR</span>
                 </div>
                 <h1
                   data-load
                   style={{ "--d": "40ms" } as React.CSSProperties}
-                  className="sf-display text-[#111215]"
+                  className="sf-display text-[#111215] [--step-display:clamp(2.1rem,8.8vw,5.75rem)] lg:[--step-display:clamp(3.5rem,5.9vw,5.75rem)]"
                 >
-                  Every statement,
+                  Bank statements,
                   <br />
-                  verified to zero.
+                  <span className="text-[#075cb5]">ready for Excel.</span>
                 </h1>
                 <p
                   data-load
                   style={{ "--d": "110ms" } as React.CSSProperties}
                   className="sf-lead mt-6 text-[#494b52]"
                 >
-                  Drop multi-page PDF bank statements, scanned statements, or VAT
-                  invoices. Deterministic cent-level math verifies{" "}
-                  <span className="font-semibold text-[#111215]">
-                    Opening + Credits − Debits = Closing
-                  </span>{" "}
-                  before exporting clean Excel (.xlsx), QuickBooks, or Xero CSV.
+                  Review each row and compare closing balances before you export to Excel, QuickBooks or Xero.
                 </p>
                 <div
                   data-load
@@ -1738,37 +1952,19 @@ export function StatementWorkbench() {
                     className="sf-btn inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#0066cc] px-6 py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#0058b3] cursor-pointer"
                   >
                     <Upload className="size-4" />
-                    <span>Upload Bank PDF / CSV Free</span>
+                    <span>Choose PDF or CSV</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const preset = SAMPLE_PRESETS[0];
-                      trackFunnelEvent("demo_unpaid_sim", { sampleId: preset.id });
-                      setInputMode("upload");
-                      setUploadedFileName("Barclays_Messy_Client_Statement_Oct2026.pdf");
-                      setCustomRawText(preset.rawPreviewText);
-                      setExtraction({
-                        ...preset.result,
-                        meta: {
-                          modeUsed: "heuristic_fallback",
-                          providerName: "Browser Local Engine",
-                          modelName: "Deterministic Balance Verifier",
-                          latencyMs: 28,
-                          warnings: [],
-                        },
-                      });
-                      setStatusNotice(
-                        `Simulated client PDF upload (${preset.result.transactions.length} rows, $0.00 balance variance verified). Try exporting QuickBooks or Xero CSV below!`
-                      );
-                      document
-                        .getElementById("workbench")
-                        ?.scrollIntoView({ behavior: "smooth" });
-                    }}
+                    disabled={isExtracting}
+                    onClick={() => openSample(selectedSampleId)}
                     className="sf-btn inline-flex min-h-12 items-center gap-2 rounded-xl border border-[#0066cc]/30 bg-white/90 px-5 py-3 text-sm font-semibold text-[#0066cc] backdrop-blur-md hover:bg-white cursor-pointer"
                   >
-                    <span>No PDF handy? Test Client Upload →</span>
+                    <span>Try a sample</span>
                   </button>
+                  <a href="#example" className="inline-flex min-h-11 items-center gap-1 text-sm font-semibold text-blue-800 hover:underline">
+                    See a balance check <ArrowUpRight className="size-4" />
+                  </a>
                 </div>
               </div>
 
@@ -1783,12 +1979,7 @@ export function StatementWorkbench() {
                 onDragLeave={(e) => {
                   if (e.currentTarget === e.target) setIsDraggingFile(false);
                 }}
-                onDrop={async (e) => {
-                  await handleWorkbenchDrop(e);
-                  document
-                    .getElementById("workbench")
-                    ?.scrollIntoView({ behavior: "smooth" });
-                }}
+                onDrop={handleWorkbenchDrop}
                 className={`sf-frosted-card rounded-2xl p-6 transition-all lg:col-span-5 ${
                   isDraggingFile ? "ring-2 ring-[#0066cc] bg-white" : ""
                 }`}
@@ -1796,10 +1987,10 @@ export function StatementWorkbench() {
                 <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#494b52]">
                   <span className="inline-flex items-center gap-1.5 text-[#111215]">
                     <ShieldCheck className="size-4 text-emerald-600" />
-                    Zero-Retention Instant Dropzone
+                    Import a statement
                   </span>
                   <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-800">
-                    2 Free Runs · No Signup
+                    Local by default
                   </span>
                 </div>
 
@@ -1812,29 +2003,25 @@ export function StatementWorkbench() {
                     <Upload className="size-5" />
                   </span>
                   <span className="mt-3 text-base font-semibold text-[#111215]">
-                    Drop bank statement PDF(s) or scanned image
+                    Drop a statement or choose a file
                   </span>
                   <span className="mt-1 text-xs text-[#494b52]">
-                    Supports multi-month PDF merge, PNG/JPG scans, CSV &amp; TXT
+                    PDF, CSV or TXT · Scans and batches use cloud OCR
                   </span>
                 </button>
 
                 <div className="mt-4 space-y-2">
                   <div className="flex items-center justify-between text-xs text-[#494b52]">
-                    <span>Or test 1-click verified sample ledgers:</span>
-                    <span className="font-mono text-[11px] text-[#111215]">$0.00 drift</span>
+                    <span>Synthetic samples</span>
+                    <span className="font-mono text-[11px] text-[#111215]">No file needed</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {SAMPLE_PRESETS.map((sample) => (
                       <button
                         key={sample.id}
                         type="button"
-                        onClick={() => {
-                          handleSelectSample(sample.id);
-                          document
-                            .getElementById("workbench")
-                            ?.scrollIntoView({ behavior: "smooth" });
-                        }}
+                        disabled={isExtracting}
+                        onClick={() => openSample(sample.id)}
                         className="sf-btn rounded-lg border border-black/8 bg-white/90 px-2.5 py-1.5 text-xs font-medium text-[#111215] hover:border-[#0066cc] hover:text-[#0066cc] cursor-pointer"
                       >
                         {sample.name}
@@ -1861,62 +2048,59 @@ export function StatementWorkbench() {
             if (e.currentTarget === e.target) setIsDraggingFile(false);
           }}
           onDrop={handleWorkbenchDrop}
-          className={`bg-[#101216] py-16 text-[#f5f5f7] lg:py-22 transition-colors ${
-            isDraggingFile ? "ring-4 ring-inset ring-[#3b82f6]/70 bg-[#121826]" : ""
+          className={`min-h-svh pt-21 pb-12 text-slate-950 transition-colors ${
+            isDraggingFile ? "ring-4 ring-inset ring-[#3b82f6]/70 bg-blue-50" : ""
           }`}
         >
           <div className="sf-wrap">
             {/* 章节标题与输入源切换 */}
             <div
               data-reveal
-              className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end"
+              className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center"
             >
-              <div>
-                <h2 className="sf-head text-white">Live studio.</h2>
-                <p className="mt-3 text-base text-[#a0a6b5]">
-                  Switch between three multi-currency statements, upload a PDF
-                  or CSV, or edit any transaction cell below to watch the
-                  reconciliation equation recalculate.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-2xl font-semibold tracking-tight xl:text-[28px]">Statement review</h2>
+              <div role="group" aria-label="Statement source" className="sf-switch flex flex-wrap items-center rounded-xl p-1 text-sm">
                 <button
                   type="button"
+                  disabled={isExtracting}
+                  aria-pressed={inputMode === "sample"}
                   onClick={() => handleSelectSample(selectedSampleId)}
-                  className={`sf-btn min-h-11 rounded-lg px-4 py-2 text-sm font-medium ${
-                    inputMode === "sample"
-                      ? "bg-[#0066cc] text-white"
-                      : "bg-[#1b1f2a] text-[#c5cad6]"
-                  }`}
+                  className="sf-btn inline-flex items-center gap-2"
                 >
-                  Verified Samples
+                  Samples
                 </button>
                 <button
                   type="button"
+                  disabled={isExtracting}
+                  aria-pressed={inputMode === "upload"}
                   onClick={() => {
-                    setInputMode("upload");
                     fileInputRef.current?.click();
                   }}
-                  className={`sf-btn inline-flex min-h-11 items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium ${
-                    inputMode === "upload"
-                      ? "bg-[#0066cc] text-white"
-                      : "bg-[#1b1f2a] text-[#c5cad6]"
-                  }`}
+                  className="sf-btn inline-flex items-center gap-2"
                 >
                   <Upload className="size-4" />
-                  <span>Upload PDF / CSV</span>
+                  <span>Upload file</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setInputMode("paste")}
-                  className={`sf-btn min-h-11 rounded-lg px-4 py-2 text-sm font-medium ${
-                    inputMode === "paste"
-                      ? "bg-[#0066cc] text-white"
-                      : "bg-[#1b1f2a] text-[#c5cad6]"
-                  }`}
+                  aria-pressed={inputMode === "paste"}
+                  disabled={isExtracting}
+                  onClick={() => {
+                    document.getElementById("raw-statement-stream")?.focus();
+                    if (inputMode === "paste") return;
+                    inputRevision.current++;
+                    setLedgerReady(false);
+                    setInputMode("paste");
+                    setEngineMode("local_zero_upload");
+                    setCustomRawText("");
+                    setUploadedFileName("");
+                    setBatchFiles([]);
+                    setUploadedPageImages([]);
+                    setStatusNotice("");
+                  }}
+                  className="sf-btn inline-flex items-center gap-2"
                 >
-                  Paste Raw Text
+                  Paste text
                 </button>
                 <input
                   ref={fileInputRef}
@@ -1933,19 +2117,19 @@ export function StatementWorkbench() {
             {recentLedgers.length > 0 && (
               <div
                 data-ui="recent-vault"
-                className="mt-6 rounded-xl border border-white/10 bg-[#151924] p-4"
+                className="mt-6 rounded-xl border border-slate-200 bg-white p-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#c5cad6]">
-                    <ShieldCheck className="size-4 text-emerald-400" />
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                    <ShieldCheck className="size-4 text-emerald-800" />
                     <span>
-                      Recent Reconciled Ledgers (Saved 100% Locally in This Browser · Never Uploaded)
+                      Saved on this device
                     </span>
                   </div>
                   <button
                     type="button"
                     onClick={handleClearRecentLedgers}
-                    className="sf-btn inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs font-medium text-[#9ca3b5] hover:text-white cursor-pointer"
+                    className="sf-btn inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-950 cursor-pointer"
                   >
                     <Trash2 className="size-3.5" />
                     <span>Clear Local Vault</span>
@@ -1957,29 +2141,38 @@ export function StatementWorkbench() {
                       key={item.id}
                       type="button"
                       onClick={() => {
+                        if (isExtracting) return;
+                        inputRevision.current++;
+                        setEngineMode("local_zero_upload");
+                        setBatchFiles([]);
+                        setUploadedPageImages([]);
+                        setUploadedFileName("");
+                        setLedgerReady(true);
+                        setSearchQuery("");
+                        setCategoryFilter("ALL");
                         setExtraction(item.result);
-                        if (item.rawText) setCustomRawText(item.rawText);
+                        setCustomRawText(item.rawText || "");
                         setInputMode("paste");
                         setStatusNotice(
-                          `Restored local ledger: ${item.result.institution} (${item.result.statementPeriod})`
+                          `Restored ${localHistoryLabel(item.result.institution)} · ${item.result.statementPeriod}`
                         );
                       }}
-                      className="sf-btn inline-flex min-h-10 items-center gap-2 rounded-lg border border-white/10 bg-[#1c2231] px-3 py-1.5 text-xs font-medium text-white hover:border-[#3b82f6] cursor-pointer"
+                      className="sf-btn inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-950 hover:border-[#3b82f6] cursor-pointer"
                     >
                       <span className="truncate max-w-[180px] font-semibold">
-                        {item.result.institution}
+                        {localHistoryLabel(item.result.institution)}
                       </span>
-                      <span className="font-mono text-[#9ca3b5] tabular-nums">
+                      <span className="font-mono text-slate-600 tabular-nums">
                         {item.result.transactions.length} tx
                       </span>
                       <span
                         className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                          item.result.reconciliation.isBalanced
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : "bg-amber-500/20 text-amber-300"
+                          !item.result.meta.warnings?.includes(INFERRED_BALANCE) && item.result.reconciliation.isBalanced
+                            ? "bg-emerald-50 text-emerald-800"
+                            : "bg-amber-50 text-amber-800"
                         }`}
                       >
-                        {item.result.reconciliation.isBalanced ? "$0.00" : "Edit"}
+                        {!item.result.meta.warnings?.includes(INFERRED_BALANCE) && item.result.reconciliation.isBalanced ? "Balanced" : "Review"}
                       </span>
                     </button>
                   ))}
@@ -1988,69 +2181,33 @@ export function StatementWorkbench() {
             )}
 
             {/* 预设样本选择栏（标记 data-ui 作为工作台顶部控件） */}
-            <div
+            {inputMode === "sample" && <div
               data-ui="sample-switcher"
-              data-reveal
-              style={{ "--delay": "70ms" } as React.CSSProperties}
-              className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3"
+              className="mt-4 flex flex-wrap gap-2"
             >
-              {SAMPLE_PRESETS.map((sample) => {
-                const active =
-                  inputMode === "sample" && selectedSampleId === sample.id;
-                return (
-                  <button
-                    key={sample.id}
-                    type="button"
-                    onClick={() => handleSelectSample(sample.id)}
-                    className={`sf-btn flex w-full flex-col justify-between rounded-xl p-5 text-left ${
-                      active
-                        ? "bg-[#0066cc] text-white"
-                        : "bg-[#181c26] text-[#f5f5f7] hover:bg-[#202634]"
-                    }`}
-                  >
-                    <div className="flex w-full items-center justify-between gap-2">
-                      <span className="text-sm font-medium opacity-85">
-                        {sample.badge}
-                      </span>
-                      <span className="text-sm tabular-nums opacity-85">
-                        {sample.pages} {sample.pages > 1 ? "pages" : "page"}
-                      </span>
-                    </div>
-                    <div className="mt-3 text-base font-semibold">
-                      {sample.name}
-                    </div>
-                    <div className="mt-1 text-sm opacity-80">
-                      {sample.fileName}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {statusNotice && (
-              <div className="mt-4 flex items-center justify-between gap-4 rounded-lg bg-[#181c26] px-4 py-3 text-sm text-[#d5d9e2]">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="size-4 shrink-0 text-[#0066cc]" />
-                  <span>{statusNotice}</span>
-                </div>
-                <span className="tabular-nums text-sm text-[#9ca3b5]">
-                  {billing.plan === "free"
-                    ? `Free quota: ${billing.creditsUsed}/${billing.creditsLimit} runs`
-                    : "Unlimited Pro License"}
-                </span>
-              </div>
-            )}
+              {SAMPLE_PRESETS.map((sample) => (
+                <button
+                  key={sample.id}
+                  type="button"
+                  aria-pressed={selectedSampleId === sample.id}
+                  onClick={() => handleSelectSample(sample.id)}
+                  className="sf-btn rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 aria-pressed:border-blue-400 aria-pressed:bg-blue-50 aria-pressed:text-blue-800"
+                >
+                  {sample.name}
+                </button>
+              ))}
+            </div>}
 
             {/* $199 Firm Pilot 专属自助交付舱：一键提交疑难银行定制模板需求 & 多席位激活指引 */}
             {billing.plan === "business" && (
-              <div className="mt-4 rounded-xl border border-[#0066cc]/40 bg-[#121929] p-4 text-xs text-[#d5d9e2]">
+              <div className="mt-4 rounded-xl border border-[#0066cc]/40 bg-blue-50 p-4 text-xs text-slate-700">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
-                    <div className="font-semibold text-white">
+                    <div className="font-semibold text-slate-950">
                       Boutique Firm Pilot Concierge Active (Unlimited Team Seats)
                     </div>
-                    <div className="mt-0.5 text-[#9ca3b5]">
-                      Share your email activation link from your inbox with any colleague, or submit a tricky regional bank / custom QBO column request below for 24h tuning:
+                    <div className="mt-0.5 text-slate-600">
+                      Keep your activation link private. Describe your bank layout or the columns you need. Do not include account numbers.
                     </div>
                   </div>
                   <form
@@ -2078,7 +2235,7 @@ export function StatementWorkbench() {
                           return;
                         }
                         formEl.reset();
-                        setStatusNotice(`Priority bank tuning queued for "${bankName}" — we will email ${contactEmail} within 24h.`);
+                        setStatusNotice(`Tuning request received for "${bankName}". Contact: ${contactEmail}.`);
                       } catch {
                         setStatusNotice("Network error — please email hello@statementflow.win directly.");
                       }
@@ -2104,7 +2261,7 @@ export function StatementWorkbench() {
                       type="submit"
                       className="sf-btn rounded-lg bg-[#0066cc] px-3.5 py-2 font-semibold text-white cursor-pointer"
                     >
-                      Queue 24h Tuning
+                      Request tuning
                     </button>
                   </form>
                 </div>
@@ -2112,201 +2269,129 @@ export function StatementWorkbench() {
             )}
 
             {/* 双栏工作台：左右各自独立标记 [data-ui] 并严格控制高度 < 820px */}
-            <div className="mt-8 grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+            <div className={`sf-panels mt-4 grid grid-cols-1 items-start gap-4 ${preparing ? "lg:grid-cols-[1.65fr_1fr]" : "lg:grid-cols-[1fr_2.25fr]"}`}>
               {/* 左栏 [data-ui]：原始票据文本流与一键提取引擎 */}
               <div
                 data-ui="source-panel"
                 data-reveal
                 style={{ "--delay": "120ms" } as React.CSSProperties}
-                className="ui-surface p-5 lg:col-span-5"
+                className="ui-surface min-w-0 p-4 xl:p-5 [overflow-wrap:anywhere]"
               >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-base font-semibold text-white">
-                      {extraction.documentTitle}
-                    </div>
-                    <div className="mt-0.5 text-sm text-[#9ca3b5]">
-                      {extraction.institution} ·{" "}
-                      <span className="tabular-nums">
-                        {extraction.accountOrInvoiceNumber}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="inline-flex rounded-lg border border-white/10 bg-[#11141d] p-0.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setEngineMode("local_zero_upload")}
-                        className={`rounded-md px-2.5 py-1.5 font-medium transition cursor-pointer ${
-                          engineMode === "local_zero_upload"
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : "text-[#9ca3b5] hover:text-white"
-                        }`}
-                        title="100% browser-local rule parser — 0 bytes leave your device"
-                      >
-                        Local 0-Upload
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEngineMode("cloud_ai")}
-                        className={`rounded-md px-2.5 py-1.5 font-medium transition cursor-pointer ${
-                          engineMode === "cloud_ai"
-                            ? "bg-[#0066cc] text-white"
-                            : "text-[#9ca3b5] hover:text-white"
-                        }`}
-                        title="Zero-retention Cloud AI deep schema parser for complex multi-column & scanned layouts"
-                      >
-                        Cloud AI OCR
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={isExtracting}
-                      onClick={handleRunExtraction}
-                      className="sf-btn inline-flex min-h-11 items-center gap-2 rounded-lg bg-[#0066cc] px-4 py-2 text-sm font-semibold text-white disabled:opacity-60 cursor-pointer"
-                    >
-                      <RefreshCw
-                        className={`size-4 ${isExtracting ? "animate-spin" : ""}`}
-                      />
-                      <span>
-                        {isExtracting
-                          ? extractProgress && extractProgress.total > 1
-                            ? `Merging ${extractProgress.current}/${extractProgress.total}...`
-                            : "Extracting..."
-                          : batchFiles.length > 1
-                          ? `Merge ${batchFiles.length} PDFs`
-                          : "Run Extraction"}
-                      </span>
-                    </button>
-                  </div>
+                <div className="flex items-center gap-2.5">
+                  <FileText className="size-5 shrink-0 text-slate-600" />
+                  <h3 id="statement-source" tabIndex={-1} className="min-w-0 text-lg font-semibold">Source statement</h3>
                 </div>
-
-                {extractProgress && (
-                  <div className="mt-3 rounded-lg border border-white/10 bg-white/5 p-3">
-                    <div className="flex items-center justify-between text-xs font-mono text-[#c7ccd9]">
-                      <span className="truncate">{extractProgress.label}</span>
-                      <span className="tabular-nums">
-                        {Math.round(
-                          (extractProgress.current / Math.max(1, extractProgress.total)) *
-                            100
-                        )}
-                        %
-                      </span>
-                    </div>
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                      <div
-                        className="h-full rounded-full bg-[#3b82f6] transition-all duration-300"
-                        style={{
-                          width: `${Math.max(
-                            12,
-                            Math.round(
-                              (extractProgress.current /
-                                Math.max(1, extractProgress.total)) *
-                                100
-                            )
-                          )}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
+                {uploadedFileName && <p className="mt-2 text-sm font-medium">{inputMode === "sample" && "Sample · "}{uploadedFileName}</p>}
+                {ledgerReady && (
+                  <p className="mt-1.5 text-sm text-slate-600 tabular-nums">
+                    {extraction.currency} · {extraction.statementPeriod}
+                  </p>
                 )}
-
-                <div className="mt-4 grid grid-cols-3 gap-2.5 text-sm">
-                  <div className="ui-tile p-3">
-                    <div className="text-sm text-[#9ca3b5]">Statement Date</div>
-                    <div className="mt-1 font-medium tabular-nums text-white">
-                      {extraction.statementPeriod}
-                    </div>
-                  </div>
-                  <div className="ui-tile p-3">
-                    <div className="text-sm text-[#9ca3b5]">Currency</div>
-                    <div className="mt-1 font-medium tabular-nums text-white">
-                      {extraction.currency}
-                    </div>
-                  </div>
-                  <div className="ui-tile p-3">
-                    <div className="text-sm text-[#9ca3b5]">Parse Time</div>
-                    <div className="mt-1 font-medium tabular-nums text-white">
-                      {extraction.meta.latencyMs} ms
-                    </div>
-                  </div>
-                </div>
-
+                {showPreview && engineControls}
                 <div className="mt-4">
                   <label
                     htmlFor="raw-statement-stream"
-                    className="block text-sm font-medium text-[#c5cad6]"
+                    className="block text-sm font-medium text-slate-700"
                   >
-                    Raw Statement Stream (Editable Input)
+                    {uploadedPageImages.length ? "Scan selected" : batchFiles.length > 1 ? "Batch source (read only)" : "Statement text"}
+                    {preparing && localMode && canRun && (
+                      <span aria-hidden="true" className="float-right hidden text-xs font-normal text-slate-600 lg:inline">Run: Ctrl / ⌘ + Enter</span>
+                    )}
                   </label>
                   <textarea
                     id="raw-statement-stream"
+                    aria-keyshortcuts={preparing && localMode && canRun ? "Control+Enter Meta+Enter" : undefined}
                     value={customRawText}
+                    readOnly={isExtracting || batchFiles.length > 1 || uploadedPageImages.length > 0}
+                    placeholder={uploadedPageImages.length ? `${uploadedPageImages.length} pages ready for Cloud AI OCR` : "Paste a date, description and amount per line. Include opening and closing balances if available."}
                     onChange={(e) => {
+                      inputRevision.current++;
+                      setLedgerReady(false);
+                      setStatusNotice(e.target.value.trim() ? "Text ready" : inputMode === "upload" ? "Paste new text or choose another file." : "");
                       setCustomRawText(e.target.value);
-                      if (inputMode === "sample") setInputMode("paste");
+                      if (inputMode === "sample") {
+                        setInputMode("paste");
+                        setUploadedFileName("");
+                      }
                     }}
-                    rows={9}
-                    className="ui-input mt-2 w-full p-3 text-base leading-relaxed tabular-nums text-[#e2e6f0]"
+                    onKeyDown={e => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && localMode && preparing && canRun && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleRunExtraction();
+                      }
+                    }}
+                    rows={uploadedPageImages.length ? 3 : preparing ? 13 : ledgerReady ? 9 : 6}
+                    className="ui-input mt-2 block min-h-36 w-full p-3 text-sm leading-6 tabular-nums text-slate-950 placeholder:text-slate-500"
                   />
                 </div>
+                {!preparing && (
+                  <>
+                    {ledgerReady && engineControls}
+                    {runControls}
+                  </>
+                )}
+                {ledgerReady && statusNotice && (
+                  <p role="status" className="mt-3 text-[13px] text-slate-600">{statusNotice}</p>
+                )}
               </div>
 
               {/* 右栏 [data-ui]：确定性对账面板 + 导出工具栏 + 可编辑明细表 */}
               <div
+                id="ledger-review"
+                tabIndex={-1}
+                role="region"
+                aria-label="Statement review"
                 data-ui="ledger-panel"
                 data-reveal
                 style={{ "--delay": "180ms" } as React.CSSProperties}
-                className="ui-surface p-5 lg:col-span-7"
+                className="ui-surface min-w-0 scroll-mt-20 p-4 xl:p-5 [overflow-wrap:anywhere]"
               >
-                {/* 对账恒等式实时横幅 */}
-                <div
-                  className={`flex flex-wrap items-center justify-between gap-3 rounded-lg p-4 ${
-                    rec.isBalanced
-                      ? "bg-[#122a20] text-[#b8f5d4]"
-                      : "bg-[#33181b] text-[#ffd4d8]"
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    {rec.isBalanced ? (
-                      <CheckCircle2 className="size-5 shrink-0 text-[#34d399]" />
-                    ) : (
-                      <AlertTriangle className="size-5 shrink-0 text-[#f87171]" />
-                    )}
-                    <div>
-                      <div className="text-base font-semibold">
-                        {rec.isBalanced
-                          ? "Reconciliation Equation Balanced"
-                          : `Discrepancy Detected (${formatMoney(rec.discrepancy, extraction.currency)})`}
-                      </div>
-                      <div className="text-sm opacity-85 tabular-nums">
-                        Opening{" "}
-                        {formatMoney(rec.openingBalance, extraction.currency)} +
-                        Credits{" "}
-                        {formatMoney(rec.totalCredits, extraction.currency)} -
-                        Debits{" "}
-                        {formatMoney(rec.totalDebits, extraction.currency)} =
-                        Calculated{" "}
-                        {formatMoney(
-                          rec.calculatedClosing,
-                          extraction.currency
+                {showPreview ? (
+                  <SamplePreview
+                    sample={findSampleById(selectedSampleId) ?? SAMPLE_PRESETS[0]}
+                    onOpen={() => openSample(selectedSampleId)}
+                  />
+                ) : !ledgerReady ? (
+                  <>
+                    <div role={importFailed ? "alert" : "status"} className="flex items-start gap-3">
+                      {importFailed ? <AlertTriangle className="mt-0.5 size-6 shrink-0 text-amber-700" /> : <FileCheck2 className="mt-0.5 size-6 shrink-0 text-slate-600" />}
+                      <div>
+                        <h3 id="import-status" tabIndex={-1} className="text-lg font-semibold">
+                          {importFailed ? "Check your statement" : isExtracting ? "Reading statement…" : "Extraction settings"}
+                        </h3>
+                        {statusNotice && <p className="mt-1 text-sm text-slate-600">{statusNotice}</p>}
+                        {importFailed && (
+                          <div className="mt-3 flex flex-wrap gap-2 text-sm font-medium">
+                            {customRawText && !needsCloud && <button type="button" className="sf-btn rounded-lg border border-slate-200 bg-white px-3 py-2" onClick={editSource}>Edit text</button>}
+                            <button type="button" onClick={() => fileInputRef.current?.click()} className="sf-btn rounded-lg border border-slate-200 bg-white px-3 py-2">Choose another file</button>
+                          </div>
                         )}
                       </div>
                     </div>
+                    {engineControls}
+                    {runControls}
+                  </>
+                ) : <>
+                <div className="sf-report" role="status" data-state={reportState}>
+                  {reportState === "match" ? <CheckCircle2 /> : <AlertTriangle />}
+                  <div>
+                    <h3 id="review-result" tabIndex={-1}>{inputMode === "sample" && "Sample · "}{!rowCount ? "No transactions to check" : inferred ? "Balances estimated" : rec.isBalanced ? "Equation Balanced" : statement ? "Balances differ" : "Totals differ"}</h3>
+                    <p>{rowCount ? `Calculated ${amountLabel(rec.calculatedClosing)} · ${statement ? "Closing balance" : "Total"} ${amountLabel(rec.closingBalance)}` : "Add a row or run extraction again."}</p>
+                    {rowCount > 0 && inferred && <p>Check missing balances against the original.</p>}
                   </div>
-
-                  <span className="rounded-md bg-[#0a0b0e]/40 px-2.5 py-1 text-sm font-semibold tabular-nums">
-                    {extraction.transactions.length} rows
-                  </span>
+                  <div className="sf-report-result">
+                    <span>{reportState === "estimate" ? "Source check" : "Difference"}</span>
+                    <strong>{reportState === "estimate" ? "Review" : amountLabel(rec.discrepancy)}</strong>
+                  </div>
                 </div>
-
                 {/* 4 项关键核算指标（期初与期末余额支持直接行内校准） */}
-                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className={`sf-totals mt-4 grid gap-2 ${wideTotals ? "grid-cols-1 min-[480px]:grid-cols-2" : "grid-cols-2 sm:grid-cols-4"}`}>
                   <div className="ui-tile p-3.5">
-                    <div className="text-sm text-[#9ca3b5]">
-                      Opening Balance
+                    <div className="flex items-center justify-between text-sm text-slate-600">
+                      Opening balance <Pencil className="size-3" />
                     </div>
+                    <div className="sf-edit mt-1">
+                      <span aria-hidden="true">{amountLabel(rec.openingBalance)}</span>
                     <input
                       type="number"
                       step="0.01"
@@ -2319,29 +2404,32 @@ export function StatementWorkbench() {
                           Number.isFinite(val) ? val : 0
                         );
                       }}
-                      className="ui-input mt-1 w-full px-2 py-1 text-base font-semibold tabular-nums text-white"
+                      className="ui-input w-full px-2 py-1 text-base font-semibold tabular-nums text-slate-950"
                     />
-                  </div>
-                  <div className="ui-tile p-3.5">
-                    <div className="text-sm text-[#9ca3b5]">
-                      Total Credits (+)
-                    </div>
-                    <div className="mt-1 text-base font-semibold tabular-nums text-[#34d399]">
-                      +{formatMoney(rec.totalCredits, extraction.currency)}
                     </div>
                   </div>
                   <div className="ui-tile p-3.5">
-                    <div className="text-sm text-[#9ca3b5]">
-                      Total Debits (-)
+                    <div className="text-sm text-slate-600">
+                      Credits
                     </div>
-                    <div className="mt-1 text-base font-semibold tabular-nums text-[#f5f5f7]">
-                      -{formatMoney(rec.totalDebits, extraction.currency)}
+                    <div className="mt-1 text-base font-semibold tabular-nums text-emerald-800">
+                      {rec.totalCredits > 0 && "+"}{amountLabel(rec.totalCredits)}
                     </div>
                   </div>
                   <div className="ui-tile p-3.5">
-                    <div className="text-sm text-[#9ca3b5]">
-                      Closing Balance
+                    <div className="text-sm text-slate-600">
+                      Debits
                     </div>
+                    <div className="mt-1 text-base font-semibold tabular-nums text-slate-950">
+                      {statement && rec.totalDebits > 0 && "−"}{amountLabel(rec.totalDebits)}
+                    </div>
+                  </div>
+                  <div className="ui-tile p-3.5">
+                    <div className="flex items-center justify-between text-sm text-slate-600">
+                      {statement ? "Closing balance" : "Total due"} <Pencil className="size-3" />
+                    </div>
+                    <div className="sf-edit mt-1">
+                      <span aria-hidden="true">{amountLabel(rec.closingBalance)}</span>
                     <input
                       type="number"
                       step="0.01"
@@ -2354,56 +2442,51 @@ export function StatementWorkbench() {
                           Number.isFinite(val) ? val : 0
                         );
                       }}
-                      className="ui-input mt-1 w-full px-2 py-1 text-base font-semibold tabular-nums text-white"
+                      className="ui-input w-full px-2 py-1 text-base font-semibold tabular-nums text-slate-950"
                     />
+                    </div>
                   </div>
                 </div>
 
-                {/* 免费额度进度与 $9 一次性买断高信噪比提示条（紧贴导出栏，消除订阅恐惧） */}
-                {billing.plan === "free" && (
-                  <div className="mt-4 flex flex-col gap-2.5 rounded-xl border border-[#0066cc]/35 bg-[#121a2b] px-3.5 py-2.5 text-xs text-[#d5d9e2] sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span className="inline-flex shrink-0 whitespace-nowrap rounded-md bg-[#0066cc]/25 px-2 py-0.5 font-mono font-semibold tabular-nums text-[#8cc4ff]">
-                        Cloud AI: {billing.creditsUsed}/{billing.creditsLimit}
-                      </span>
-                      <span>
-                        Full QBO/Xero/Excel exports, Batch Merge &amp; Vision OCR:{" "}
-                        <strong className="text-white">$29 once</strong> (saves $439/yr vs $39/mo).
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={directCheckoutLoading === "pro"}
-                      onClick={() => void startDirectCheckout("pro", "workbench_bar")}
-                      className="sf-btn shrink-0 whitespace-nowrap rounded-lg bg-[#0066cc] px-3 py-1.5 font-semibold text-white hover:bg-[#0058b3] disabled:opacity-60 cursor-pointer"
-                    >
-                      {directCheckoutLoading === "pro" ? "Opening..." : "Unlock Lifetime · $29 →"}
-                    </button>
-                  </div>
-                )}
-
-                {/* 搜索过滤与导出工具栏 */}
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="flex items-center gap-2 text-base font-semibold">
+                    Transactions
+                    <span role="status" className="text-[13px] font-normal text-slate-600">
+                      {rowSummary}
+                    </span>
+                  </h3>
+                  <div className="sf-filters flex flex-wrap items-center gap-2">
                     <div className="relative">
-                      <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[#9ca3b5]" />
+                      <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-slate-600" />
                       <input
+                        ref={searchField}
                         type="search"
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Filter merchant..."
-                        aria-label="Filter transactions by merchant"
-                        className="ui-input min-h-11 pr-3 pl-9 text-base"
+                        onKeyDown={e => {
+                          if (filtering && e.key === "Escape") {
+                            e.preventDefault();
+                            clearFilters();
+                          }
+                        }}
+                        placeholder="Search"
+                        aria-label="Search by merchant, description or date"
+                        className="ui-input min-h-11 w-44 pr-9 pl-9 text-sm xl:w-48"
                       />
+                      {filtering && filteredTransactions.length > 0 && (
+                        <button type="button" className="sf-btn absolute inset-y-0 right-0 grid w-9 place-items-center rounded-lg text-slate-600" aria-label="Clear filters" title="Clear filters" onClick={clearFilters}>
+                          <X className="size-4" />
+                        </button>
+                      )}
                     </div>
 
                     <select
                       aria-label="Filter by category"
                       value={categoryFilter}
                       onChange={(e) => setCategoryFilter(e.target.value)}
-                      className="ui-input min-h-11 px-3 text-base"
+                      className="ui-input min-h-11 max-w-40 px-3 text-sm xl:max-w-none"
                     >
-                      <option value="ALL">All Categories</option>
+                      <option value="ALL">All categories</option>
                       {ALL_CATEGORIES.map((cat) => (
                         <option key={cat} value={cat}>
                           {cat}
@@ -2413,106 +2496,31 @@ export function StatementWorkbench() {
 
                     <button
                       type="button"
+                      ref={addRow}
                       onClick={handleAddTransactionRow}
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#252b3b] px-3.5 py-2 text-sm font-medium text-white"
+                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-slate-100 px-3.5 py-2 text-sm font-medium text-slate-950"
                     >
                       <Plus className="size-4" />
-                      <span>Add Row</span>
+                      <span>Add row</span>
                     </button>
 
-                    {!extraction.reconciliation.isBalanced && (
-                      <button
-                        type="button"
-                        onClick={handleAutoBalanceRow}
-                        className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#14532d] px-3.5 py-2 text-sm font-semibold text-[#86efac] hover:bg-[#166534]"
-                      >
-                        <span>
-                          Auto-Balance ({Math.abs(extraction.reconciliation.discrepancy).toFixed(2)})
-                        </span>
-                      </button>
-                    )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleExportExcel}
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#0066cc] px-3.5 py-2 text-sm font-semibold text-white cursor-pointer"
-                    >
-                      <FileSpreadsheet className="size-4" />
-                      <span>Excel (.xlsx)</span>
-                      {isCustomUnpaid && (
-                        <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold">
-                          PRO
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportCsv}
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#252b3b] px-3.5 py-2 text-sm font-medium text-white cursor-pointer"
-                    >
-                      <Download className="size-4" />
-                      <span>
-                        {isCustomUnpaid && extraction.transactions.length > 5
-                          ? "CSV (5-Row Preview)"
-                          : "CSV"}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportQuickBooks}
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#1d3b2a] px-3.5 py-2 text-sm font-medium text-[#86efac] hover:bg-[#234a34] cursor-pointer"
-                    >
-                      <Download className="size-4" />
-                      <span>QuickBooks</span>
-                      {isCustomUnpaid && (
-                        <span className="rounded bg-emerald-400/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-200">
-                          PRO
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportXero}
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#19324a] px-3.5 py-2 text-sm font-medium text-[#7dd3fc] hover:bg-[#1f3f5e] cursor-pointer"
-                    >
-                      <Download className="size-4" />
-                      <span>Xero</span>
-                      {isCustomUnpaid && (
-                        <span className="rounded bg-sky-400/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-200">
-                          PRO
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportJson}
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#252b3b] px-3.5 py-2 text-sm font-medium text-white cursor-pointer"
-                    >
-                      <FileText className="size-4" />
-                      <span>JSON</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCopyJson}
-                      aria-label="Copy JSON to clipboard"
-                      className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#252b3b] px-3 py-2 text-sm font-medium text-white cursor-pointer"
-                    >
-                      {copiedJson ? (
-                        <Check className="size-4 text-[#34d399]" />
-                      ) : (
-                        <Copy className="size-4" />
-                      )}
-                    </button>
-                  </div>
                 </div>
 
                 {/* 紧凑滚动交易明细表（限制最大高度以避免 [data-ui] 超出 1.6×视口高度） */}
-                <div className="mt-4 max-h-[320px] overflow-x-auto overflow-y-auto rounded-lg bg-[#11131a] p-2">
-                  <table className="ui-table w-full text-left text-sm">
-                    <thead>
-                      <tr className="text-sm text-[#9ca3b5]">
+                <a href="#ledger-exports"
+                  onClick={event => {
+                    event.preventDefault();
+                    document.getElementById("ledger-exports")?.focus();
+                  }}
+                  className="sr-only focus:not-sr-only focus:mt-3 focus:inline-block focus:text-blue-800">
+                  Skip to export options
+                </a>
+                <div className="sf-ledger-scroll mt-3 max-h-80 scroll-pt-12 overflow-auto rounded-lg border border-slate-200 bg-white">
+                  <table className="ui-table w-full text-left text-sm" aria-label="Editable transactions">
+                    <thead className="sticky top-0 z-10 bg-slate-50">
+                      <tr className="text-[13px] text-slate-600">
                         <th className="py-2.5 pr-2 pl-2 font-medium">Date</th>
                         <th className="py-2.5 px-2 font-medium">Merchant</th>
                         <th className="py-2.5 px-2 font-medium">Category</th>
@@ -2521,17 +2529,14 @@ export function StatementWorkbench() {
                           Amount ({extraction.currency})
                         </th>
                         <th className="py-2.5 pl-2 text-right font-medium">
-                          Act
+                          <span className="sr-only">Remove</span>
                         </th>
                       </tr>
                     </thead>
                     <tbody>
-                      {(isCustomUnpaid
-                        ? filteredTransactions.slice(0, 5)
-                        : filteredTransactions
-                      ).map((tx) => (
+                      {filteredTransactions.slice(0, visibleCount).map((tx, index) => (
                         <tr key={tx.id} className="align-middle">
-                          <td className="py-2 pr-2 pl-2 tabular-nums text-[#d5d9e2]">
+                          <td className="py-2 pr-2 pl-2 tabular-nums text-slate-700">
                             <input
                               type="text"
                               value={tx.date}
@@ -2541,25 +2546,26 @@ export function StatementWorkbench() {
                                   date: e.target.value,
                                 })
                               }
-                              className="ui-input w-[112px] px-2 py-1.5 font-mono text-xs tabular-nums"
+                              className="ui-input w-[106px] px-2 py-1.5 font-mono text-xs tabular-nums"
                             />
                           </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="text"
+                          <td className="py-2 px-1">
+                            <textarea
+                              ref={index === 0 ? firstMerchant : undefined}
+                              rows={1}
                               value={tx.merchant}
+                              title={tx.merchant}
                               aria-label={`Merchant for ${tx.date}`}
-                              onChange={(e) =>
-                                updateTransaction(tx.id, {
-                                  merchant: e.target.value,
-                                })
-                              }
-                              className="ui-input w-full min-w-[130px] px-2.5 py-1.5 text-base"
+                              onChange={(e) => updateTransaction(tx.id, {
+                                merchant: e.target.value.replace(/[\r\n]+/g, " "),
+                              })}
+                              className="ui-input block w-full min-w-0 resize-none px-2.5 py-1.5"
                             />
                           </td>
-                          <td className="py-2 px-2">
+                          <td className="py-2 px-1">
                             <select
                               aria-label={`Category for ${tx.merchant}`}
+                              title={tx.category}
                               value={tx.category}
                               onChange={(e) =>
                                 updateTransaction(tx.id, {
@@ -2567,7 +2573,7 @@ export function StatementWorkbench() {
                                     .value as TransactionCategory,
                                 })
                               }
-                              className="ui-input min-w-[150px] px-2 py-1.5 text-base"
+                              className="ui-input min-w-[96px] max-w-[172px] xl:max-w-[190px] px-2 py-1.5 text-base"
                             >
                               {ALL_CATEGORIES.map((cat) => (
                                 <option key={cat} value={cat}>
@@ -2576,25 +2582,28 @@ export function StatementWorkbench() {
                               ))}
                             </select>
                           </td>
-                          <td className="py-2 px-2">
+                          <td className="py-2 px-1">
                             <button
                               type="button"
+                              title={tx.type === "credit" ? "Change to debit" : "Change to credit"}
                               onClick={() =>
                                 updateTransaction(tx.id, {
                                   type:
                                     tx.type === "credit" ? "debit" : "credit",
                                 })
                               }
-                              className={`sf-btn rounded-md px-2.5 py-1 text-sm font-semibold ${
+                              className={`sf-btn whitespace-nowrap rounded-md px-2.5 py-1 text-sm font-semibold ${
                                 tx.type === "credit"
-                                  ? "bg-[#122a20] text-[#34d399]"
-                                  : "bg-[#252b3b] text-[#d5d9e2]"
+                                  ? "bg-emerald-50 text-emerald-800"
+                                  : "bg-slate-100 text-slate-700"
                               }`}
                             >
-                              {tx.type.toUpperCase()}
+                              {tx.type === "credit" ? "Credit" : "Debit"}
                             </button>
                           </td>
-                          <td className="py-2 px-2 text-right">
+                          <td className="py-2 px-1 text-right">
+                            <div className="sf-edit sf-amount font-semibold tabular-nums" title={amountLabel(tx.amount)}>
+                            <span aria-hidden="true">{tx.amount.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2})}</span>
                             <input
                               type="number"
                               step="0.01"
@@ -2608,15 +2617,16 @@ export function StatementWorkbench() {
                                     : 0,
                                 });
                               }}
-                              className="ui-input w-28 px-2.5 py-1.5 text-right text-base tabular-nums"
+                              className="ui-input w-full min-w-0 px-2 py-1.5 text-right text-base tabular-nums"
                             />
+                            </div>
                           </td>
                           <td className="py-2 pl-2 text-right">
                             <button
                               type="button"
                               onClick={() => handleDeleteTransactionRow(tx.id)}
                               aria-label={`Delete ${tx.merchant}`}
-                              className="sf-btn inline-flex size-9 items-center justify-center rounded-md bg-[#1f2430] text-[#9ca3b5] hover:text-[#f87171]"
+                              className="sf-btn inline-flex size-9 items-center justify-center rounded-md text-slate-500 hover:bg-rose-50 hover:text-rose-800"
                             >
                               <Trash2 className="size-4" />
                             </button>
@@ -2624,63 +2634,23 @@ export function StatementWorkbench() {
                         </tr>
                       ))}
                       {isCustomUnpaid && filteredTransactions.length > 5 && (
-                        <>
-                          {filteredTransactions.slice(5, 8).map((lockedTx, idx) => (
-                            <tr
-                              key={`locked-${lockedTx.id}-${idx}`}
-                              aria-hidden="true"
-                              className="select-none pointer-events-none opacity-45 blur-[5px]"
-                            >
-                              <td className="py-2 pr-2 pl-2 font-mono text-xs text-[#9ca3b5]">
-                                2026-••-••
-                              </td>
-                              <td className="py-2 px-2 text-sm text-[#d5d9e2]">
-                                RECONCILED LEDGER ENTRY #{idx + 6}
-                              </td>
-                              <td className="py-2 px-2 text-xs text-[#9ca3b5]">
-                                Verified Category
-                              </td>
-                              <td className="py-2 px-2 text-xs font-semibold text-[#9ca3b5]">
-                                {lockedTx.type.toUpperCase()}
-                              </td>
-                              <td className="py-2 px-2 text-right font-mono text-sm text-[#d5d9e2]">
-                                •••.••
-                              </td>
-                              <td className="py-2 pl-2 text-right text-xs text-[#9ca3b5]">
-                                ••
-                              </td>
-                            </tr>
-                          ))}
                           <tr>
-                            <td colSpan={6} className="pt-3 pb-2">
-                              <div className="rounded-xl border border-[#3b82f6]/40 bg-[#111927] p-4 sm:p-5 text-left shadow-lg">
-                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                                  <div className="space-y-1">
-                                    <div className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold text-[#34d399]">
-                                      <CheckCircle2 className="size-4" />
-                                      <span>
-                                        ✓ All {filteredTransactions.length} rows mathematically reconciled ($0.00 variance)
-                                      </span>
-                                    </div>
-                                    <p className="text-sm font-semibold text-white">
-                                      +{filteredTransactions.length - 5} remaining ledger rows &amp; QuickBooks / Xero / Excel exports ready to unlock
-                                    </p>
-                                    <p className="text-xs text-[#9ca3b5]">
-                                      First 5 rows shown above so you can verify accuracy. Unlock full export in 10 seconds (no subscription required).
-                                    </p>
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                            <td colSpan={6} className="p-3">
+                              <div className="rounded-lg bg-slate-50 p-3">
+                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                  <p className="text-sm text-slate-700">Showing 5 of {filteredTransactions.length} matching rows. Totals include the entire ledger.</p>
+                                  <div className="flex min-w-0 flex-wrap items-center gap-2.5">
                                     <button
                                       type="button"
                                       disabled={directCheckoutLoading === "business"}
                                       onClick={() =>
                                         void startDirectCheckout("business", "table_row_lock")
                                       }
-                                      className="sf-btn min-h-10 rounded-lg border border-white/20 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/15 cursor-pointer"
+                                      className="sf-btn min-h-10 rounded-lg border border-slate-200 bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-slate-200 cursor-pointer"
                                     >
                                       {directCheckoutLoading === "business"
                                         ? "Opening..."
-                                        : "Firm Unlimited · $199"}
+                                        : "Firm Pilot · $199"}
                                     </button>
                                     <button
                                       type="button"
@@ -2692,44 +2662,63 @@ export function StatementWorkbench() {
                                     >
                                       {directCheckoutLoading === "pro"
                                         ? "Opening..."
-                                        : "Unlock Lifetime Pro · $29 →"}
+                                        : "Unlock full export · $29 →"}
                                     </button>
                                   </div>
                                 </div>
                               </div>
                             </td>
                           </tr>
-                        </>
                       )}
                     </tbody>
                   </table>
+                  {!filteredTransactions.length && (
+                    <p className="mx-auto p-5 text-center text-sm text-slate-600">
+                      {filtering ? "No transactions match." : "No transactions left. Add a row or run extraction again."}
+                      {filtering && <button type="button" className="sf-btn ml-2 font-medium text-blue-700" onClick={clearFilters}>Clear filters</button>}
+                    </p>
+                  )}
                 </div>
-              </div>
-            </div>
-
-            {/* 35 秒真实操作演示视频（移至交互工作台正下方，既保留实机证据又不遮挡核心平账表） */}
-            <div className="mt-12 overflow-hidden rounded-2xl border border-[#242a38] bg-[#0b0d12] shadow-2xl">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1d2230] px-5 py-3 text-xs text-[#9ca3b5]">
-                <div className="flex items-center gap-2 font-medium text-white">
-                  <span className="inline-block size-2 rounded-full bg-[#34d399]" />
-                  <span>
-                    35s Live Product Walkthrough · Multi-PDF Batch → $0.00
-                    Balance Proof → QuickBooks / Xero CSV
-                  </span>
+                <div className="mt-4 border-t border-slate-200 pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                    <h3 id="ledger-exports" tabIndex={-1} className="font-semibold">Export ledger</h3>
+                    {isCustomUnpaid && (
+                      <button type="button" disabled={directCheckoutLoading === "pro"}
+                        onClick={() => void startDirectCheckout("pro", "workbench_bar")}
+                        className="sf-btn text-sm font-semibold text-slate-800 hover:underline disabled:opacity-60">
+                        {directCheckoutLoading === "pro" ? "Opening…" : "Unlock exports · $29"}
+                      </button>
+                    )}
+                  </div>
+                  <p className="mt-1 flex max-w-none items-start gap-1.5 text-[13px] text-slate-600">
+                    {isCustomUnpaid && rowCount > 0 && <LockKeyhole className="mt-0.5 size-3.5 shrink-0" />}
+                    <span>
+                      {!rowCount ? "Add a transaction to export." : isCustomUnpaid
+                        ? `${csvPreview ? "Free CSV: first 5 rows. " : ""}Full exports require a one-time license.`
+                        : "Excel includes transactions and reconciliation on separate sheets."}
+                      {filtering && " Filters only change this view."}
+                    </span>
+                  </p>
+                  <div className="sf-exports mt-3 flex flex-wrap items-center gap-2">
+                    {csvPreview && csvButton}
+                    <button type="button" disabled={!rowCount} onClick={handleExportExcel}
+                      className={`sf-btn ${csvPreview ? "" : "sf-primary"}`}>
+                      {isCustomUnpaid ? <LockKeyhole className="size-4" /> : <FileSpreadsheet className="size-4" />}
+                      Export Excel (.xlsx)
+                    </button>
+                    {!csvPreview && csvButton}
+                    <button type="button" disabled={!rowCount} onClick={handleExportQuickBooks} className="sf-btn">QuickBooks</button>
+                    <button type="button" disabled={!rowCount} onClick={handleExportXero} className="sf-btn">Xero</button>
+                    <button type="button" disabled={!rowCount} onClick={handleExportJson} className="sf-btn">JSON</button>
+                    <button type="button" disabled={!rowCount} onClick={handleCopyJson}
+                      aria-label="Copy JSON to clipboard" title="Copy JSON to clipboard" className="sf-btn">
+                      {copiedJson ? <Check className="size-4 text-emerald-800" /> : <Copy className="size-4" />}
+                    </button>
+                  </div>
+                  <p role="status" className="mt-2 text-sm text-slate-700 empty:mt-0">{exportNotice}</p>
                 </div>
-                <span className="font-mono text-[#66b3ff]">
-                  100% Browser-Local + Vision OCR
-                </span>
+                </>}
               </div>
-              <video
-                src="/demo/statementflow-demo.mp4"
-                loop
-                muted
-                playsInline
-                controls
-                preload="metadata"
-                className="aspect-video w-full bg-[#0a0b0e] object-cover"
-              />
             </div>
           </div>
         </section>
@@ -2760,7 +2749,7 @@ export function StatementWorkbench() {
                     1924.
                   </span>
                   <span className="tabular-nums text-[#f5f5f7]">
-                    100 years of balance verification
+                    Archive photograph
                   </span>
                 </figcaption>
               </figure>
@@ -2786,41 +2775,12 @@ export function StatementWorkbench() {
                     />
                   </div>
                   <div className="mt-4 flex flex-wrap items-baseline justify-between gap-2 text-sm text-[#a0a6b5]">
-                    <span>
-                      High-speed web press stream converted into verified
-                      ledgers.
-                    </span>
-                    <span className="tabular-nums text-[#f5f5f7]">
-                      60 fps stream
-                    </span>
+                    <span>Printing presses at the Las Vegas Review-Journal.</span>
                   </div>
                 </div>
-
-                <div className="grid grid-cols-3 gap-4 pt-2">
-                  <div>
-                    <div className="sf-lead font-semibold tabular-nums text-white">
-                      $0.00
-                    </div>
-                    <div className="mt-1 text-sm text-[#a0a6b5]">
-                      Allowed drift
-                    </div>
-                  </div>
-                  <div>
-                    <div className="sf-lead font-semibold tabular-nums text-white">
-                      1.4s
-                    </div>
-                    <div className="mt-1 text-sm text-[#a0a6b5]">
-                      Median parse
-                    </div>
-                  </div>
-                  <div>
-                    <div className="sf-lead font-semibold tabular-nums text-white">
-                      5 formats
-                    </div>
-                    <div className="mt-1 text-sm text-[#a0a6b5]">
-                      XLSX, QBO, Xero, CSV, JSON
-                    </div>
-                  </div>
+                <div className="border-t border-white/20 pt-5">
+                  <div className="text-xl font-semibold">Opening balance + credits − debits</div>
+                  <p className="mt-2 text-[#bfc6d1]">Compare this result with the closing balance on the bank statement. A match checks the arithmetic, not the accuracy of every entry.</p>
                 </div>
               </div>
             </div>
@@ -2842,19 +2802,17 @@ export function StatementWorkbench() {
             >
               <div>
                 <h2 className="sf-head text-[#141413]">
-                  Four stages, two seconds.
+                  How the balance check works
                 </h2>
                 <p className="sf-lead mt-4 text-[#4a4944]">
-                  Every upload travels through a single horizontal verification
-                  bar. Language models structure messy text; deterministic
-                  TypeScript math guarantees the accounting balance.
+                  Check the original dates and amounts, then compare the calculated and reported balances. Edits update the difference as you work.
                 </p>
               </div>
               <a
                 href="#workbench"
                 className="sf-btn inline-flex min-h-11 items-center gap-2 self-start rounded-lg bg-[#141413] px-5 py-2.5 text-sm font-semibold text-[#f5f5f7] lg:self-auto"
               >
-                <span>Test pipeline live</span>
+                <span>Open workspace</span>
                 <ArrowUpRight className="size-4" />
               </a>
             </div>
@@ -2873,9 +2831,6 @@ export function StatementWorkbench() {
                 >
                   <div className="flex items-center justify-between gap-2 text-sm opacity-80">
                     <span className="font-medium">{stage.stepWord}</span>
-                    <span className="tabular-nums font-semibold">
-                      {stage.durationLabel}
-                    </span>
                   </div>
                   <div className="mt-6">
                     <div className="text-base font-semibold">{stage.title}</div>
@@ -2942,27 +2897,24 @@ export function StatementWorkbench() {
               className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end"
             >
               <div>
-                <h2 className="sf-head text-[#111215]">Simple, honest pricing.</h2>
+                <h2 className="sf-head text-[#111215]">Plans and pricing</h2>
                 <p className="mt-3 text-base text-[#494b52]">
-                  Verify $0.00 balance accuracy on your own PDF free with zero
-                  signup. Upgrade once via Creem.io Merchant of Record—no
-                  recurring subscription traps.
+                  Try a statement before you pay. Full exports are a one-time purchase. Firms can also request a separate onboarding pilot.
                 </p>
               </div>
 
               <div className="inline-flex items-center gap-2 rounded-xl bg-[#f5f5f7] px-4 py-2.5 text-sm font-medium text-[#111215]">
                 <ShieldCheck className="size-4 text-[#0066cc]" />
-                <span>Secured by Creem.io (Global Tax MoR)</span>
+                <span>Checkout by Creem.io</span>
               </div>
             </div>
 
-            {/* Blueprint: Three columns aligned at bottom, stepping up in height */}
-            <div className="mt-12 grid grid-cols-1 items-end gap-6 lg:grid-cols-12">
+            <div className="mt-10 grid grid-cols-1 items-stretch gap-5 lg:grid-cols-12">
               {/* Tier 1: Starter */}
               <div
                 data-reveal
                 style={{ "--delay": "0ms" } as React.CSSProperties}
-                className="flex min-h-[380px] flex-col justify-between overflow-hidden rounded-xl bg-[#f5f5f7] text-[#111215] lg:col-span-4"
+                className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl bg-[#f5f5f7] text-[#111215] lg:col-span-4"
               >
                 <div className="p-8">
                   <div className="text-base font-semibold">Free Preview</div>
@@ -2970,17 +2922,16 @@ export function StatementWorkbench() {
                     <span className="sf-lead font-semibold tabular-nums">
                       $0
                     </span>
-                    <span className="text-sm text-[#494b52]">/no signup</span>
+                    <span className="text-sm text-[#494b52]">no signup</span>
                   </div>
                   <p className="mt-3 text-sm text-[#494b52]">
-                    Verify accuracy on your own bank statement PDF before paying
-                    a single cent.
+                    Try a sample or compare a statement with your original file.
                   </p>
                   <ul className="mt-6 space-y-2.5 text-sm text-[#111215]">
-                    <li>2 free single-PDF runs (100% UI rows visible)</li>
-                    <li>100% browser-local PDF text parsing</li>
-                    <li>Deterministic $0.00 balance verification</li>
-                    <li>5-row CSV preview + full sample QBO/Xero/XLSX</li>
+                    <li>2 free cloud runs for single text documents</li>
+                    <li>Local text extraction, one file at a time</li>
+                    <li>Closing balance comparison</li>
+                    <li>5-row CSV preview for longer ledgers · full sample exports</li>
                   </ul>
                 </div>
 
@@ -2993,19 +2944,19 @@ export function StatementWorkbench() {
                 </a>
               </div>
 
-              {/* Tier 2: StatementFlow Pro (One-Time $9, 100% matches Creem product) */}
+              {/* Tier 2: Full export license */}
               <div
                 data-reveal
                 style={{ "--delay": "90ms" } as React.CSSProperties}
-                className="flex min-h-[450px] flex-col justify-between overflow-hidden rounded-xl bg-[#151921] text-[#f5f5f7] lg:col-span-4"
+                className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl bg-[#151921] text-[#f5f5f7] lg:col-span-4"
               >
                 <div className="p-8">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-base font-semibold text-white">
-                      StatementFlow Pro
+                      Full export license
                     </span>
                     <span className="rounded-md bg-[#0066cc] px-2.5 py-1 text-sm font-semibold text-white">
-                      Best Value
+                      One time
                     </span>
                   </div>
                   <div className="mt-3 flex items-baseline gap-1.5">
@@ -3015,14 +2966,13 @@ export function StatementWorkbench() {
                     <span className="text-sm text-[#a0a6b5]">one-time</span>
                   </div>
                   <p className="mt-3 text-sm text-[#a0a6b5]">
-                    Pay once, unlock unlimited conversions forever. Built for
-                    bookkeepers, SMB owners, and solo operators.
+                    A lifetime license for full exports. Review one text statement locally or choose cloud processing for batches and scans.
                   </p>
                   <ul className="mt-6 space-y-2.5 text-sm text-[#e2e6f0]">
-                    <li>Unlimited batch multi-PDF conversions</li>
-                    <li>Scanned PDF & photo Vision OCR engine</li>
-                    <li>Native QuickBooks (3-col) & Xero (5-col) CSV</li>
-                    <li>Zero monthly fees · Automatic VAT receipt</li>
+                    <li>Unlimited batch PDF conversion via Cloud AI</li>
+                    <li>Optional cloud OCR sends page images to the model provider</li>
+                    <li>Excel workbook · QuickBooks and Xero CSV</li>
+                    <li>No monthly subscription</li>
                   </ul>
                 </div>
 
@@ -3032,7 +2982,7 @@ export function StatementWorkbench() {
                   onClick={() => void startDirectCheckout("pro", "pricing_card")}
                   className="sf-btn flex min-h-16 w-full items-center justify-between bg-[#0066cc] px-8 text-base font-semibold text-white hover:bg-[#0058b3] disabled:opacity-60 cursor-pointer"
                 >
-                  <span>{directCheckoutLoading === "pro" ? "Opening Checkout..." : "Unlock Pro Forever"}</span>
+                  <span>{directCheckoutLoading === "pro" ? "Opening Checkout..." : "Unlock full export"}</span>
                   <span className="tabular-nums">$29 once</span>
                 </button>
               </div>
@@ -3041,7 +2991,7 @@ export function StatementWorkbench() {
               <div
                 data-reveal
                 style={{ "--delay": "180ms" } as React.CSSProperties}
-                className="flex min-h-[520px] flex-col justify-between overflow-hidden rounded-xl bg-[#0a0b0e] text-[#f5f5f7] lg:col-span-4"
+                className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl bg-[#0a0b0e] text-[#f5f5f7] lg:col-span-4"
               >
                 <div className="p-8">
                   <div className="text-base font-semibold text-white">
@@ -3054,14 +3004,13 @@ export function StatementWorkbench() {
                     <span className="text-sm text-[#a0a6b5]">one-time pilot</span>
                   </div>
                   <p className="mt-3 text-sm text-[#a0a6b5]">
-                    Zero-risk 14-day guided pilot for boutique firms reconciling
-                    dozens of client accounts every month.
+                    A guided 14-day pilot for 1–3 client books. Discuss the layout, column mapping and timing before you start.
                   </p>
                   <ul className="mt-6 space-y-2.5 text-sm text-[#e2e6f0]">
-                    <li>Unlimited team seats (no per-user tax)</li>
-                    <li>White-glove tuning on your tricky bank PDFs</li>
-                    <li>Custom QBO / Xero / Sage column presets</li>
-                    <li>Upgrade path to $999 air-gapped Docker</li>
+                    <li>Unlimited team seats during the pilot</li>
+                    <li>Bank template tuning</li>
+                    <li>Custom column requests reviewed with your team</li>
+                    <li>Private deployment assessed separately</li>
                   </ul>
                 </div>
 
@@ -3077,71 +3026,19 @@ export function StatementWorkbench() {
               </div>
             </div>
 
-            {/* 竞品年费与数据隐私硬核对比矩阵（建立明确 ROI 锚点，放大 $9 买断与 $199 无限席位超值感） */}
-            <div className="mt-10 overflow-x-auto rounded-2xl border border-black/8 bg-[#f8f9fc] p-5 sm:p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-4">
-                <div>
-                  <div className="text-xs font-semibold uppercase tracking-wider text-[#0066cc]">
-                    Annual Total Cost &amp; Client Privacy Benchmark
-                  </div>
-                  <div className="mt-0.5 text-base font-semibold text-[#111215]">
-                    Why 1,000+ bookkeepers &amp; founders ditch $39/mo cloud PDF subscriptions
-                  </div>
-                </div>
-                <span className="rounded-full bg-emerald-500/12 px-3 py-1 text-xs font-semibold text-emerald-800">
-                  14-Day 100% Money-Back Guarantee
-                </span>
-              </div>
-              <table className="w-full min-w-[600px] text-left text-sm">
-                <thead>
-                  <tr className="border-b border-black/10 text-xs uppercase tracking-wider text-[#494b52]">
-                    <th className="py-2.5 pr-4 font-semibold">Dimension</th>
-                    <th className="py-2.5 px-4 font-semibold">DocuClipper</th>
-                    <th className="py-2.5 px-4 font-semibold">Dext Prepare</th>
-                    <th className="py-2.5 pl-4 font-semibold text-[#0066cc]">StatementFlow AI</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-black/6 text-[#111215]">
-                  <tr>
-                    <td className="py-3 pr-4 font-medium">1-Year Solo Cost</td>
-                    <td className="py-3 px-4 tabular-nums text-[#494b52]">$468 / yr ($39/mo)</td>
-                    <td className="py-3 px-4 tabular-nums text-[#494b52]">$600+ / yr</td>
-                    <td className="py-3 pl-4 font-bold tabular-nums text-[#0066cc]">$29 once (Saves $439/yr)</td>
-                  </tr>
-                  <tr>
-                    <td className="py-3 pr-4 font-medium">5-Seat CPA Firm Cost</td>
-                    <td className="py-3 px-4 tabular-nums text-[#494b52]">$1,188+ / yr</td>
-                    <td className="py-3 px-4 tabular-nums text-[#494b52]">$2,400+ / yr (seat tax)</td>
-                    <td className="py-3 pl-4 font-bold tabular-nums text-[#0066cc]">$199 Pilot · Unlimited Seats</td>
-                  </tr>
-                  <tr>
-                    <td className="py-3 pr-4 font-medium">Client PDF Storage</td>
-                    <td className="py-3 px-4 text-[#494b52]">Uploaded to vendor cloud</td>
-                    <td className="py-3 px-4 text-[#494b52]">Stored in vendor cloud</td>
-                    <td className="py-3 pl-4 font-semibold text-emerald-700">100% Browser-Local / Zero Retention</td>
-                  </tr>
-                  <tr>
-                    <td className="py-3 pr-4 font-medium">Balance Math Guard</td>
-                    <td className="py-3 px-4 text-[#494b52]">Manual spot check</td>
-                    <td className="py-3 px-4 text-[#494b52]">OCR invoice focus</td>
-                    <td className="py-3 pl-4 font-semibold text-[#111215]">Deterministic $0.00 Cent Proof</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+            <StatementExample />
 
-            {/* B2B 三阶务实破冰与免费 4 小时脱敏样本预审通道（彻底消除 $199 首单顾虑） */}
             <div className="mt-10 rounded-2xl border border-[#2a3142] bg-[#141720] p-6 sm:p-8">
               <div className="grid grid-cols-1 items-center gap-6 lg:grid-cols-12">
                 <div className="lg:col-span-7">
                   <div className="text-xs font-semibold uppercase tracking-wider text-[#66b3ff]">
-                    For Bookkeeping Firms &amp; Accounting Teams · Zero-Risk Pre-Pilot Proof
+                    For bookkeeping teams
                   </div>
                   <h3 className="mt-1.5 text-xl font-semibold text-white">
-                    Skeptical about a tricky regional or scanned bank PDF? Get a free 4-hour QBO/Xero proof first.
+                    Will your layout work?
                   </h3>
                   <p className="mt-2 text-sm text-[#a0a6b5]">
-                    Attach 1 redacted or tricky client PDF right here (or enter your firm email). Our financial engineering team will email back the $0.00-reconciled QuickBooks/Xero CSV &amp; Excel proof within 4 hours before you spend $199.
+                    Start with the bank name and the columns you need. No file is required. If you attach one, use synthetic rows or a redacted sample. Submitting sends your email, request, file name and a text excerpt or scan details to our team.
                   </p>
                 </div>
 
@@ -3150,10 +3047,10 @@ export function StatementWorkbench() {
                   className="rounded-xl border border-white/10 bg-[#0e1118] p-4 lg:col-span-5 space-y-2.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-xs font-semibold text-white">
-                    <span>Request Free 4h Sample Tuning &amp; Pilot Spec</span>
+                    <span>Request a sample review</span>
                     <label className="inline-flex items-center gap-1 rounded-md border border-[#0066cc]/50 bg-[#0066cc]/15 px-2 py-1 text-[11px] font-medium text-[#8cc4ff] hover:bg-[#0066cc]/25 cursor-pointer">
                       <Upload className="size-3" />
-                      <span>{pilotSampleFile ? "Change PDF" : "Attach Sample PDF"}</span>
+                      <span>{pilotSampleFile ? "Change file" : "Attach example"}</span>
                       <input
                         type="file"
                         accept=".pdf,.csv,.txt"
@@ -3164,7 +3061,7 @@ export function StatementWorkbench() {
                   </div>
                   {pilotSampleFile && (
                     <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-300 truncate">
-                      Attached locally: {pilotSampleFile.name}
+                      Ready to send: {pilotSampleFile.name}
                     </div>
                   )}
                   <input
@@ -3184,14 +3081,14 @@ export function StatementWorkbench() {
                       onChange={(e) => setPilotLeadBank(e.target.value)}
                       placeholder="e.g. Wells Fargo / Barclays → QBO"
                       aria-label="Target bank and accounting format"
-                      className="block min-h-11 flex-1 rounded-lg border border-white/15 bg-[#161b26] px-3 py-2 text-base text-white placeholder:text-[#7c8498] focus:border-[#0066cc] focus:outline-none sm:text-sm"
+                      className="block min-h-11 min-w-0 flex-1 rounded-lg border border-white/15 bg-[#161b26] px-3 py-2 text-base text-white placeholder:text-[#7c8498] focus:border-[#0066cc] focus:outline-none sm:text-sm"
                     />
                     <button
                       type="submit"
                       disabled={pilotLeadLoading}
                       className="sf-btn min-h-11 shrink-0 rounded-lg bg-[#0066cc] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0058b3] disabled:opacity-60 cursor-pointer"
                     >
-                      {pilotLeadLoading ? "Sending..." : "Get 4h Proof →"}
+                      {pilotLeadLoading ? "Sending..." : "Request review →"}
                     </button>
                   </div>
                   {pilotLeadMsg && (
@@ -3205,7 +3102,7 @@ export function StatementWorkbench() {
               <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-3">
                 <div className="rounded-xl border border-[#242a38] bg-[#0e1118] p-5">
                   <div className="text-xs font-mono text-[#34d399]">
-                    STEP 1 · PAID PILOT
+                    FIRM PILOT
                   </div>
                   <div className="mt-1 text-2xl font-bold tabular-nums text-white">
                     $199{" "}
@@ -3217,15 +3114,13 @@ export function StatementWorkbench() {
                     14-Day Boutique Firm Pilot
                   </div>
                   <p className="mt-2 text-xs leading-relaxed text-[#9ca3b5]">
-                    Unlimited seats for 1–3 client books, white-glove tuning on
-                    your trickiest scanned/regional bank PDFs, plus native
-                    QBO/Xero exports.
+                    Use a redacted example to agree on template tuning and check the exported columns in your accounting software.
                   </p>
                 </div>
 
                 <div className="rounded-xl border border-[#0066cc] bg-[#0e1118] p-5">
                   <div className="text-xs font-mono text-[#66b3ff]">
-                    STEP 2 · SELF-HOSTED PACK
+                    PRIVATE DEPLOYMENT
                   </div>
                   <div className="mt-1 text-2xl font-bold tabular-nums text-white">
                     $999{" "}
@@ -3234,18 +3129,16 @@ export function StatementWorkbench() {
                     </span>
                   </div>
                   <div className="mt-1 text-sm font-medium text-white">
-                    Air-Gapped Docker Deployment
+                    Self-hosting assessment
                   </div>
                   <p className="mt-2 text-xs leading-relaxed text-[#9ca3b5]">
-                    Run StatementFlow inside your firm&apos;s own VPC/office
-                    server with zero external data egress, batch CLI/API, and
-                    local Ollama/OpenAI routing.
+                    Confirm deployment requirements before purchase. Test offline tasks with networking disabled. Cloud OCR and external model calls require a connection and send data outside your environment.
                   </p>
                 </div>
 
                 <div className="rounded-xl border border-[#242a38] bg-[#0e1118] p-5">
                   <div className="text-xs font-mono text-[#a0a6b5]">
-                    STEP 3 · ENTERPRISE CUSTOM
+                    CUSTOM PROJECT
                   </div>
                   <div className="mt-1 text-2xl font-bold tabular-nums text-white">
                     $2,500+{" "}
@@ -3254,11 +3147,10 @@ export function StatementWorkbench() {
                     </span>
                   </div>
                   <div className="mt-1 text-sm font-medium text-white">
-                    Custom ERP & SLA Integration
+                    Integration assessment
                   </div>
                   <p className="mt-2 text-xs leading-relaxed text-[#9ca3b5]">
-                    Direct NetSuite/Sage/ERP webhook pipelines, custom audit
-                    rules, and dedicated 30-day architect onboarding support.
+                    Describe the destination system and required fields. Integration feasibility, support and delivery dates need separate confirmation.
                   </p>
                 </div>
               </div>
@@ -3279,9 +3171,7 @@ export function StatementWorkbench() {
               <div data-reveal className="lg:col-span-4">
                 <h2 className="sf-head text-white">Common questions.</h2>
                 <p className="mt-4 text-base text-[#a0a6b5]">
-                  How StatementFlow combines language-model extraction with
-                  deterministic accounting math, privacy guards, and global tax
-                  compliance.
+                  What the balance check covers, when data leaves your device and how to review an export.
                 </p>
               </div>
 
@@ -3326,9 +3216,7 @@ export function StatementWorkbench() {
                 StatementFlow Financial Engineering
               </div>
               <p className="mt-2 text-sm text-[#a0a6b5]">
-                Deterministic bank statement, tax invoice, and multi-currency
-                receipt extraction studio. Built for zero-discrepancy accounting
-                workflows.
+                Review transactions and compare balances before importing a statement into your accounting software.
               </p>
             </div>
 
@@ -3357,7 +3245,7 @@ export function StatementWorkbench() {
                       href="#archival-proof"
                       className="inline-flex min-h-8 items-center hover:text-white"
                     >
-                      Archival Ledger Proof
+                      Financial history gallery
                     </a>
                   </li>
                   <li>
@@ -3374,7 +3262,7 @@ export function StatementWorkbench() {
                       href="mailto:hello@statementflow.win?subject=StatementFlow%20Accounting%20Partner%20Inquiry"
                       className="inline-flex min-h-8 items-center hover:text-white"
                     >
-                      Accounting Partner Program
+                      Partnership inquiries
                     </a>
                   </li>
                 </ul>
@@ -3386,6 +3274,7 @@ export function StatementWorkbench() {
                   <li>
                     <button
                       type="button"
+                      disabled={!ledgerReady}
                       onClick={handleExportExcel}
                       className="inline-flex min-h-8 items-center hover:text-white"
                     >
@@ -3395,6 +3284,7 @@ export function StatementWorkbench() {
                   <li>
                     <button
                       type="button"
+                      disabled={!ledgerReady}
                       onClick={handleExportQuickBooks}
                       className="inline-flex min-h-8 items-center hover:text-white cursor-pointer"
                     >
@@ -3404,6 +3294,7 @@ export function StatementWorkbench() {
                   <li>
                     <button
                       type="button"
+                      disabled={!ledgerReady}
                       onClick={handleExportJson}
                       className="inline-flex min-h-8 items-center hover:text-white"
                     >
@@ -3440,7 +3331,7 @@ export function StatementWorkbench() {
                       onClick={() => setCheckoutPlan("business")}
                       className="inline-flex min-h-8 items-center hover:text-white"
                     >
-                      Firm API License
+                      14-day Firm Pilot
                     </button>
                   </li>
                 </ul>
@@ -3452,11 +3343,10 @@ export function StatementWorkbench() {
           <div className="mt-12">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div className="text-base font-semibold text-white">
-                Dedicated Bank & Platform Converters ({PSEO_BANK_ENTRIES.length}{" "}
-                Supported)
+                Bank and platform guides
               </div>
               <span className="text-xs text-[#8b92a5]">
-                100% client-side · US, UK, Canada, AU/NZ, Europe & APAC
+                Local text extraction · optional cloud OCR
               </span>
             </div>
             <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
@@ -3476,9 +3366,7 @@ export function StatementWorkbench() {
             {PSEO_BANK_ENTRIES.length > 16 && (
               <details className="mt-4 rounded-xl border border-[#222733] bg-[#101319] p-4">
                 <summary className="cursor-pointer select-none text-sm font-medium text-[#c5cad6] hover:text-white">
-                  Browse all {PSEO_BANK_ENTRIES.length} supported banks &
-                  accounting CSV converters (+{PSEO_BANK_ENTRIES.length - 16}{" "}
-                  more)
+                  Browse all {PSEO_BANK_ENTRIES.length} guides
                 </summary>
                 <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
                   {PSEO_BANK_ENTRIES.slice(16).map((bank) => (
@@ -3496,20 +3384,6 @@ export function StatementWorkbench() {
                 </div>
               </details>
             )}
-          </div>
-
-          {/* Blueprint: The mark, built large (12-column architectural wordmark blocks) */}
-          <div
-            aria-hidden="true"
-            className="mt-12 grid grid-cols-2 gap-3 lg:grid-cols-12"
-          >
-            <div className="flex h-20 items-end rounded-xl bg-[#151921] p-4 text-base font-semibold tracking-tight text-white lg:col-span-7">
-              STATEMENTFLOW
-            </div>
-            <div className="flex h-20 items-end justify-between rounded-xl bg-[#0066cc] p-4 text-base font-semibold tabular-nums text-white lg:col-span-5">
-              <span>VERIFIED</span>
-              <span>2026</span>
-            </div>
           </div>
 
           <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-white/10 pt-6 text-sm text-[#c7ccd9]">

@@ -5,14 +5,16 @@
  */
 export async function extractTextFromPdfBytes(
   bytes: Uint8Array
-): Promise<{ text: string; pages: number }> {
+): Promise<{ text: string; pages: number; textPages: number; unreadablePages: number[] }> {
   const pdfjs = await import("pdfjs-dist");
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
   const loadingTask = pdfjs.getDocument({ data: bytes });
   const doc = await loadingTask.promise;
 
+  const pages = doc.numPages;
   const pageTexts: string[] = [];
+  const unreadablePages: number[] = [];
 
   try {
     for (let pageNum = 1; pageNum <= doc.numPages; pageNum += 1) {
@@ -32,32 +34,28 @@ export async function extractTextFromPdfBytes(
         .filter((v): v is { text: string; x: number; y: number } => v !== null);
 
       // PDF 坐标系 Y 轴自底向上，按 Y 降序、同 Y 行内按 X 升序排列
-      items.sort((a, b) => {
-        if (Math.abs(a.y - b.y) > 3) return b.y - a.y;
-        return a.x - b.x;
-      });
-
-      const lines: string[] = [];
-      let currentLine: string[] = [];
-      let currentY: number | null = null;
-
+      // Group by a fixed baseline first. A fuzzy Y comparator is not transitive.
+      items.sort((a, b) => b.y - a.y);
+      const rows: (typeof items)[] = [];
       for (const item of items) {
-        if (currentY === null || Math.abs(item.y - currentY) <= 3) {
-          currentLine.push(item.text);
-          if (currentY === null) currentY = item.y;
-        } else {
-          lines.push(currentLine.join(" ").replace(/\s+/g, " ").trim());
-          currentLine = [item.text];
-          currentY = item.y;
-        }
+        const row = rows.at(-1);
+        if (!row || row[0].y - item.y > 3) rows.push([item]);
+        else row.push(item);
       }
-      if (currentLine.length > 0) {
-        lines.push(currentLine.join(" ").replace(/\s+/g, " ").trim());
+      const lines = rows.map(row => row.sort((a, b) => a.x - b.x)
+        .map(item => item.text).join(" ").replace(/\s+/g, " ").trim());
+      // A selectable page number or column header over a scan is not a text layer.
+      const body = lines.filter(line => !/^(?:(?:page\s*)?\d+(?:\s*(?:of|\/)\s*\d+)?|date\s+(?:description|details|transaction)\b.*)$/i.test(line));
+      // Account IDs, date ranges and phone numbers survive on otherwise scanned pages.
+      // Require a monetary figure (including a split row's amount), not just any digit.
+      const figure = /(?:^|[^\d./])\d[\d,]*[.,]\d{2}(?![\d./])/;
+      // Keep a date + description at the page break: the amount may be on the next page.
+      const splitRow = /^(?:\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\s+[A-Za-z]/;
+      if (!body.some(line => figure.test(line)) && !splitRow.test(body.at(-1) ?? "")) {
+        unreadablePages.push(pageNum);
       }
-
-      if (lines.length > 0) {
-        pageTexts.push(lines.join("\n"));
-      }
+      else pageTexts.push([...(pages > 1 ? [`--- PDF page ${pageNum} ---`] : []), ...lines].join("\n"));
+      page.cleanup();
     }
   } finally {
     await loadingTask.destroy();
@@ -65,7 +63,9 @@ export async function extractTextFromPdfBytes(
 
   return {
     text: pageTexts.join("\n"),
-    pages: doc.numPages,
+    pages,
+    textPages: pageTexts.length,
+    unreadablePages,
   };
 }
 
@@ -108,4 +108,10 @@ export async function renderPdfPagesToJpegDataUrls(
   }
 
   return images;
+}
+
+export function missingPageNotice(pages: number[]): string {
+  if (!pages.length) return "";
+  const list = pages.slice(0, 6).join(", ") + (pages.length > 6 ? "…" : "");
+  return `No readable figures on ${pages.length === 1 ? "page" : "pages"} ${list}. `;
 }

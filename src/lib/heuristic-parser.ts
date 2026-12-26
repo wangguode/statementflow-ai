@@ -82,6 +82,8 @@ function inferCategory(desc: string, type: "credit" | "debit"): TransactionCateg
   return "Uncategorized";
 }
 
+export const INFERRED_BALANCE = "Balances estimated — check against the original statement";
+
 const MONTH_MAP: Record<string, string> = {
   jan: "01",
   feb: "02",
@@ -97,19 +99,33 @@ const MONTH_MAP: Record<string, string> = {
   dec: "12",
 };
 
-function normalizeDate(rawDate: string, fallbackYear: string): string {
-  const trimmed = rawDate.trim().replace(/,/g, "");
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+type DateOrder = "DMY" | "MDY";
+type DateContext = { order?: DateOrder };
+const datePrefixRegex =
+  /^"?(\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+[A-Za-z]{3}[a-z]*(?:\s+\d{2,4})?|[A-Za-z]{3}[a-z]*\s+\d{1,2}(?:,?\s+\d{2,4})?)"?(?:\s+|[,;\t]+)(.+)$/;
+const shortDate = /^(\d{1,2})([./-])(\d{1,2})(?:\2(\d{2}|\d{4}))?$/;
+const datedSummary = /^(balance\s+forward|opening\s+balance|ending\s+balance|closing\s+balance|total\b)/i;
 
-  // MM/DD/YYYY, DD/MM/YYYY, or MM/DD (US statements like Chase/Wells Fargo)
-  const slash = trimmed.match(/^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?$/);
-  if (slash) {
-    const [, p1, p2, p3] = slash;
-    const year = p3 ? (p3.length === 2 ? `20${p3}` : p3) : fallbackYear;
-    const n1 = Number(p1);
-    const month = n1 > 12 ? p2.padStart(2, "0") : p1.padStart(2, "0");
-    const day = n1 > 12 ? p1.padStart(2, "0") : p2.padStart(2, "0");
-    return `${year}-${month}-${day}`;
+// A later transaction can disambiguate earlier rows, but never another file.
+function dateHint(rawDate: string): DateOrder | undefined {
+  const parts = rawDate.match(shortDate);
+  if (!parts) return;
+  const a = Number(parts[1]), b = Number(parts[3]);
+  if (a > 12 && a <= 31 && b >= 1 && b <= 12) return "DMY";
+  if (b > 12 && b <= 31 && a >= 1 && a <= 12) return "MDY";
+}
+
+function normalizeDate(rawDate: string, fallbackYear: string, order?: DateOrder): string {
+  const trimmed = rawDate.trim().replace(/,/g, "");
+  const iso = trimmed.match(/^(\d{4})([./-])(\d{1,2})\2(\d{1,2})$/);
+  if (iso) return `${iso[1]}-${iso[3].padStart(2, "0")}-${iso[4].padStart(2, "0")}`;
+
+  const numeric = trimmed.match(shortDate);
+  if (numeric) {
+    const [, a, , b, y] = numeric;
+    const year = y ? (y.length === 2 ? `20${y}` : y) : fallbackYear;
+    const [month, day] = order === "DMY" ? [b, a] : [a, b];
+    return `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
   }
 
   // DD Mon YYYY or DD Mon (UK/AU/EU statements like Barclays, Lloyds, CommBank)
@@ -134,7 +150,7 @@ function normalizeDate(rawDate: string, fallbackYear: string): string {
     }
   }
 
-  return `${fallbackYear}-01-15`;
+  return "";
 }
 
 function parseAccountingAmount(token: string): {
@@ -145,15 +161,17 @@ function parseAccountingAmount(token: string): {
   isDr: boolean;
 } | null {
   const t = token.trim();
-  const isParens = /^\(.*\)$/.test(t);
-  const isCr = /\bCR$/i.test(t);
-  const isDr = /\bDR$/i.test(t);
-  const hasMinus = isParens || t.includes("-") || isDr;
-  const hasPlus = t.includes("+") || isCr;
-  const cleaned = t.replace(/[()CRDRcrdr$£€,\s+-]/g, "").replace(/^(CA|A|HK|S)\$/i, "");
-  if (!/^\d+\.\d{2}$/.test(cleaned)) return null;
-  const value = Math.round(Number(cleaned) * 100) / 100;
-  if (!Number.isFinite(value)) return null;
+  const negative = t.startsWith("(") && t.endsWith(")");
+  const match = (negative ? t.slice(1, -1).trim() : t).match(
+    /^([+-]?)\s*(?:CA\$|A\$|[$£€])?\s*((?:\d+|\d{1,3}(?:,\d{3})+)\.\d{2})(?:\s*(CR|DR))?$/i
+  );
+  if (!match || (negative && (match[1] || match[3]))) return null;
+  const isCr = match[3]?.toUpperCase() === "CR";
+  const isDr = match[3]?.toUpperCase() === "DR";
+  const hasMinus = negative || match[1] === "-" || isDr;
+  const hasPlus = match[1] === "+" || isCr;
+  const value = Number(match[2].replaceAll(",", ""));
+  if (!Number.isSafeInteger(Math.round(value * 100)) || (hasMinus && hasPlus)) return null;
   return { value, hasMinus, hasPlus, isCr, isDr };
 }
 
@@ -165,20 +183,44 @@ export function parseDocumentHeuristically(
   fileName: string,
   modeUsed: ExtractionMode = "heuristic_fallback",
   extraWarnings: string[] = []
-): ExtractionResult {
+): ExtractionResult & { sourceLine?: number } {
   const start = Date.now();
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const lines: { line: string; sourceLine: number; position: string; expectsBalance: boolean; dates: DateContext; conflict: boolean }[] = [];
+  let dates: DateContext = {};
+  let page = 0, lineNo = 0, expectsBalance = false;
+  for (const [index, raw] of text.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    const marker = line.match(/^--- PDF page (\d+) ---$/);
+    if (marker) { page = Number(marker[1]); lineNo = 0; continue; }
+    lineNo++;
+    if (/^=== FILE:/i.test(line)) {
+      dates = {}; page = 0; expectsBalance = false;
+      continue;
+    }
+    if (!line || /^page\s+\d+\b/i.test(line)) continue;
+    const header = line.match(/^date[\s,;]+(?:\(?(DD[./-]MM|MM[./-]DD)(?:[./-](?:YYYY|YY))?\)?[\s,;]+)?(?:description|details|transaction)\b/i);
+    const match = line.match(datePrefixRegex);
+    const format = header?.[1]?.toUpperCase();
+    const hint = format ? (format.startsWith("DD") ? "DMY" : "MDY")
+      : match && !datedSummary.test(match[2].trim()) ? dateHint(match[1]) : undefined;
+    const conflict = !!hint && !!dates.order && hint !== dates.order;
+    dates.order ??= hint;
+    if (header && !conflict) {
+      expectsBalance = /\bbalance\b/i.test(line);
+      continue;
+    }
+    lines.push({ line, dates, conflict, sourceLine: index + 1, position: page ? `Page ${page}, line ${lineNo}` : `Line ${lineNo}`, expectsBalance });
+  }
+  let sourceLine: number | undefined;
+  let problem = "";
 
   const yearMatch = text.match(/\b(202[0-9])\b/);
   const fallbackYear = yearMatch?.[1] || new Date().getFullYear().toString();
 
-  const currency = /\bAUD\b|A\$/i.test(text)
-    ? "AUD"
-    : /\bCAD\b|CA\$/i.test(text)
+  const currency = /\bCAD\b|CA\$/i.test(text)
     ? "CAD"
+    : /\bAUD\b|A\$/i.test(text)
+    ? "AUD"
     : /£|\bGBP\b/i.test(text)
     ? "GBP"
     : /€|\bEUR\b/i.test(text)
@@ -191,89 +233,131 @@ export function parseDocumentHeuristically(
     ? "receipt"
     : "bank_statement";
 
+  let hasOpening = false;
+  let hasClosing = false;
   let openingBalance: number | null = null;
   let closingBalance: number | null = null;
   const transactions: TransactionItem[] = [];
 
-  const datePrefixRegex =
-    /^"?(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+[A-Za-z]{3}[a-z]*(?:\s+\d{2,4})?|[A-Za-z]{3}[a-z]*\s+\d{1,2}(?:,?\s+\d{2,4})?)"?(?:\s+|[,;\t]+)(.+)$/;
-
   const trailingAmountsRegex =
-    /(\(?[+-]?\s*(?:CA\$|A\$|[$£€])?\s*\d[\d,]*\.\d{2}\)?(?:\s*(?:CR|DR))?)(?:\s+|[,;\t]+)(\(?[+-]?\s*(?:CA\$|A\$|[$£€])?\s*\d[\d,]*\.\d{2}\)?(?:\s*(?:CR|DR))?)?\s*$/i;
+    /(\(?[+-]?\s*(?:CA\$|A\$|[$£€])?\s*\d[\d,]*\.\d{2}\)?(?:\s*(?:CR|DR))?)(?:(?:\s+|[,;\t]+)(\(?[+-]?\s*(?:CA\$|A\$|[$£€])?\s*\d[\d,]*\.\d{2}\)?(?:\s*(?:CR|DR))?))?\s*$/i;
 
   let runningBalanceCents: number | null = null;
 
-  for (const line of lines) {
-    if (/^(=== FILE:|page \d+|date\s+description)/i.test(line)) continue;
+  for (let i = 0; i < lines.length; i++) {
+    const { line, expectsBalance } = lines[i];
+    const source = lines[i];
+    const stop = (reason: string) => {
+      sourceLine = source.sourceLine;
+      problem = `${source.position}: ${reason}. Check the source, then run again.`;
+      transactions.length = 0;
+    };
 
-    const openMatch = line.match(
-      /(?:beginning|opening|previous|brought\s+forward)\s+balance.*?(\(?-?\s*(?:CA\$|A\$|[$£€])?\s*\d[\d,]*\.\d{2}\)?)/i
-    );
-    if (openMatch && openingBalance === null) {
-      const parsedOpen = parseAccountingAmount(openMatch[1]);
-      if (parsedOpen) {
-        openingBalance = parsedOpen.hasMinus ? -parsedOpen.value : parsedOpen.value;
-        runningBalanceCents = Math.round(openingBalance * 100);
-        continue;
-      }
+    if (source.conflict) {
+      stop("conflicting date formats. Use YYYY-MM-DD"); break;
     }
-
-    const closeMatch = line.match(
-      /(?:ending|closing|new|carried\s+forward|grand\s+total|total\s+amount\s+due)\s*(?:balance)?.*?(\(?-?\s*(?:CA\$|A\$|[$£€])?\s*\d[\d,]*\.\d{2}\)?)/i
+    const summary = line.match(
+      /^((?:beginning|opening|previous|ending|closing|new)\s+balance|(?:brought|carried)\s+forward\s+balance|balance\s+(?:brought|carried)\s+forward|grand\s+total|total\s+amount\s+due)\b\s*[:;,]?\s*(.*)$/i
     );
-    if (closeMatch) {
-      const parsedClose = parseAccountingAmount(closeMatch[1]);
-      if (parsedClose) {
-        closingBalance = parsedClose.hasMinus ? -parsedClose.value : parsedClose.value;
-        continue;
+    if (summary) {
+      const [, label, amount] = summary;
+      const parsed = parseAccountingAmount(amount);
+      if (!parsed) { stop("unreadable statement balance"); break; }
+      const balance = parsed.hasMinus ? -parsed.value : parsed.value;
+      const cents = Math.round(balance * 100);
+      if (/forward/i.test(label)) {
+        if (runningBalanceCents !== null && cents !== runningBalanceCents) {
+          stop("page balance does not match the previous rows"); break;
+        }
+        runningBalanceCents = cents;
+        if (!transactions.length && /brought/i.test(label)) {
+          openingBalance = balance;
+          hasOpening = true;
+        }
+      } else if (/^(beginning|opening|previous)/i.test(label)) {
+        if (hasOpening && openingBalance !== balance) { stop("conflicting opening balances"); break; }
+        hasOpening = true;
+        openingBalance = balance;
+        if (!transactions.length) runningBalanceCents = cents;
+      } else {
+        if (hasClosing && closingBalance !== balance) { stop("conflicting closing balances"); break; }
+        hasClosing = true;
+        closingBalance = balance;
       }
-    }
-
-    const dm = line.match(datePrefixRegex);
-    if (!dm) continue;
-    const [, rawDate, rest] = dm;
-    if (/^(balance\s+forward|opening\s+balance|ending\s+balance|closing\s+balance|total\b)/i.test(rest.trim())) {
       continue;
     }
 
-    const am = rest.match(trailingAmountsRegex);
-    if (!am) continue;
+    const dm = line.match(datePrefixRegex);
+    if (!dm) {
+      if (/^"?(?:\d{4}[./-]\d{1,2}[./-]\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\b/.test(line)) {
+        stop("incomplete transaction"); break;
+      }
+      continue;
+    }
+    const rawDate = dm[1];
+    let rest = dm[2];
+    // The permissive date pattern also matches headings like "Account 12".
+    if (/^[A-Za-z]/.test(rawDate) && !MONTH_MAP[rawDate.slice(0, 3).toLowerCase()]) continue;
+    if (datedSummary.test(rest.trim())) {
+      continue;
+    }
 
+    let am = rest.match(trailingAmountsRegex);
+    // Join only a standalone amount row after removing known page furniture.
+    // A subsequent dated row or ambiguous description must never be consumed.
+    if (!am) {
+      const next = lines[i + 1]?.line;
+      const continuation = next?.match(trailingAmountsRegex);
+      if (continuation?.index === 0 && !/[\d,]+\.\d+\s*$/.test(rest)) {
+        rest += ` ${next}`;
+        am = rest.match(trailingAmountsRegex);
+        i++;
+      }
+    }
+    const numeric = rawDate.match(shortDate);
+    if (numeric && !source.dates.order && Number(numeric[1]) !== Number(numeric[3])) {
+      stop("unclear date. Use YYYY-MM-DD"); break;
+    }
+    const date = normalizeDate(rawDate, fallbackYear, source.dates.order);
+    if (!date || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) {
+      stop("invalid transaction date"); break;
+    }
+    if (!am || (am.index && !/^[\s,;]|^$/.test(am[0]) && !/[\s,;]$/.test(rest.slice(0, am.index)))) {
+      stop("missing or unreadable amount"); break;
+    }
     const amt1 = parseAccountingAmount(am[1]);
     const amt2 = am[2] ? parseAccountingAmount(am[2]) : null;
-    if (!amt1) continue;
+    if (!amt1 || ((expectsBalance || am[2]) && !amt2)) {
+      stop("check the amount and balance columns"); break;
+    }
 
     const rawDesc = rest
       .slice(0, am.index ?? rest.length)
       .replace(/^[,;\t\s"]+|[,;\t\s"]+$/g, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (!rawDesc || rawDesc.length < 2) continue;
+    if (!rawDesc || /(?:^|[\s,;])[($£€+\-]*[\dO,]+\.[\dO]+\)?$/i.test(rawDesc)) {
+      stop("unclear description or extra amount"); break;
+    }
 
-    let txAmount = amt1.value;
+    const txAmount = amt1.value;
     let txType: "credit" | "debit" = "debit";
 
     if (amt2) {
       // 双金额列（金额 + 行尾运行余额）：利用与上一行余额的精确分位差值 100% 确定借贷方向
-      txAmount = amt1.value;
       const nextBalCents = Math.round((amt2.hasMinus ? -amt2.value : amt2.value) * 100);
       const txCents = Math.round(txAmount * 100);
-      if (txCents === 0) continue;
+
 
       if (runningBalanceCents !== null) {
-        if (Math.abs(runningBalanceCents + txCents - nextBalCents) <= 2) {
-          txType = "credit";
-        } else if (Math.abs(runningBalanceCents - txCents - nextBalCents) <= 2) {
-          txType = "debit";
-        } else {
-          txType =
-            amt1.hasPlus || /\b(credit|deposit|payout|transfer in|refund|ach credit|payroll|stripe)\b/i.test(rawDesc)
-              ? "credit"
-              : "debit";
+        const delta = nextBalCents - runningBalanceCents;
+        if (Math.abs(delta) !== txCents || (delta > 0 && amt1.hasMinus) || (delta < 0 && amt1.hasPlus)) {
+          stop("amount does not match the change in balance"); break;
         }
+        txType = delta > 0 ? "credit" : "debit";
       } else {
         txType =
-          amt1.hasPlus || /\b(credit|deposit|payout|transfer in|refund|ach credit|stripe)\b/i.test(rawDesc)
+          amt1.hasPlus || (!amt1.hasMinus && /\b(credit|deposit|payout|transfer in|refund|ach credit|stripe)\b/i.test(rawDesc))
             ? "credit"
             : "debit";
         if (openingBalance === null) {
@@ -281,21 +365,19 @@ export function parseDocumentHeuristically(
             (txType === "credit" ? nextBalCents - txCents : nextBalCents + txCents) / 100;
         }
       }
+      if (amt1.hasMinus) txType = "debit";
+      else if (amt1.hasPlus) txType = "credit";
       runningBalanceCents = nextBalCents;
-      if (closingBalance === null) {
+      if (!hasClosing) {
         closingBalance = nextBalCents / 100;
       }
     } else {
-      if (amt1.value === 0) continue;
+
       const isExplicitCredit =
         amt1.hasPlus ||
         /\b(credit|deposit|payout|transfer in|refund|payment received|ach credit|wire in)\b/i.test(rawDesc);
-      const isExplicitDebit =
-        amt1.hasMinus ||
-        documentType !== "bank_statement" ||
-        /\b(debit|withdrawal|purchase|card|pos|fee|charge|check|ach debit|wire out|payment to)\b/i.test(rawDesc);
-
-      txType = isExplicitCredit && !amt1.hasMinus ? "credit" : isExplicitDebit ? "debit" : "debit";
+      txType = isExplicitCredit && !amt1.hasMinus ? "credit" : "debit";
+      if (runningBalanceCents !== null) runningBalanceCents += Math.round(txAmount * 100) * (txType === "credit" ? 1 : -1);
     }
 
     const merchant = rawDesc
@@ -307,7 +389,7 @@ export function parseDocumentHeuristically(
 
     transactions.push({
       id: `local-${transactions.length + 1}`,
-      date: normalizeDate(rawDate, fallbackYear),
+      date,
       description: rawDesc,
       merchant: merchant || "Merchant",
       category: inferCategory(rawDesc, txType),
@@ -318,12 +400,14 @@ export function parseDocumentHeuristically(
   }
 
   const warnings = [...extraWarnings];
-  if (transactions.length === 0) {
+  if (problem) warnings.unshift(problem);
+  else if (transactions.length === 0) {
     warnings.push(
       "Local zero-network rule parser found 0 standard date/amount rows in this layout. Switch to 'Cloud AI Deep Parse' to handle complex multi-column or scanned statements."
     );
   }
 
+  if (!hasClosing || (documentType === "bank_statement" && !hasOpening)) warnings.push(INFERRED_BALANCE);
   const effectiveOpening = openingBalance ?? 0;
   const computedCredits = transactions
     .filter((t) => t.type === "credit")
@@ -339,13 +423,14 @@ export function parseDocumentHeuristically(
       : Math.round(computedDebits * 100) / 100);
 
   return {
+    ...(sourceLine && { sourceLine }),
     documentTitle: fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "),
     institution:
       documentType === "invoice"
         ? "Vendor Billing Statement"
         : "Browser-Local Deterministic Parser",
     documentType,
-    accountOrInvoiceNumber: "LOCAL-ZERO-UPLOAD",
+    accountOrInvoiceNumber: "",
     statementPeriod:
       transactions.length > 0
         ? `${transactions[0].date} – ${transactions[transactions.length - 1].date}`
@@ -360,9 +445,9 @@ export function parseDocumentHeuristically(
     ),
     meta: {
       modeUsed,
-      providerName: "100% Browser-Local Engine (0 Network Bytes)",
+      providerName: "Local parser",
       modelName: "statementflow-local-v2",
-      latencyMs: Math.max(4, Date.now() - start),
+      latencyMs: Date.now() - start,
       warnings,
     },
   };

@@ -74,7 +74,7 @@ export function AISettingsModal({
               AI Extraction Engine
             </h2>
             <p className="mt-1 text-sm text-[#494b52]">
-              Use our zero-key managed engine out of the box, or attach your own OpenAI-compatible API endpoint (BYOK).
+              Choose a provider for Cloud AI OCR. Local extraction does not need an API key.
             </p>
           </div>
           <button
@@ -193,7 +193,7 @@ export function AISettingsModal({
                   htmlFor="ai-api-key"
                   className="block text-xs font-semibold text-[#111215]"
                 >
-                  API Secret Key (Stored in Browser Only · Never Logged)
+                  API key (saved here and sent with Cloud AI requests)
                 </label>
                 <input
                   id="ai-api-key"
@@ -213,7 +213,7 @@ export function AISettingsModal({
           <div className="flex items-center gap-2.5 rounded-xl border border-black/5 bg-[#eef0f5] px-3.5 py-3 text-xs text-[#494b52]">
             <ShieldCheck className="size-4 shrink-0 text-[#0066cc]" />
             <span>
-              Protected by 30s timeout guards, strict JSON schema validation, and deterministic cent-level reconciliation.
+              Cloud AI sends statement text or page images through our service to the model provider. Your own provider may charge for usage.
             </span>
           </div>
           {validationErr && (
@@ -286,7 +286,7 @@ export function CheckoutModal({
   const planTitle =
     plan === "business"
       ? "Boutique Firm Pilot (14-Day · Unlimited Seats)"
-      : "StatementFlow AI Pro (Lifetime Unlimited)";
+      : "StatementFlow (Full export license)";
 
   async function handleConfirmCheckout(e: React.FormEvent) {
     e.preventDefault();
@@ -331,7 +331,7 @@ export function CheckoutModal({
         );
         window.location.href = `mailto:${to}?subject=${subj}&body=${body}`;
         setErrorMsg(
-          `Direct B2B invoice draft opened for ${to}. You can also email us directly with your sample bank PDF.`
+          `Invoice request draft opened for ${to}. Share only redacted examples or synthetic rows.`
         );
         return;
       }
@@ -390,8 +390,8 @@ export function CheckoutModal({
               </div>
               <div className="text-xs text-[#494b52]">
                 {plan === "business"
-                  ? "Unlimited firm seats · Saves $989+/yr vs Dext per-seat"
-                  : "No monthly subscription · Saves $439/yr vs $39/mo tools"}
+                  ? "Unlimited seats during the pilot"
+                  : "Full exports · No monthly subscription"}
               </div>
             </div>
             <div className="text-2xl font-bold tabular-nums text-[#111215]">
@@ -403,7 +403,7 @@ export function CheckoutModal({
           <div className="flex items-center gap-2.5 rounded-xl border border-emerald-600/20 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-medium text-emerald-950">
             <ShieldCheck className="size-4 shrink-0 text-emerald-700" />
             <span>
-              <strong>14-Day 100% Money-Back Guarantee:</strong> If any client bank PDF fails $0.00 reconciliation, reply to your receipt for an instant full refund.
+              <strong>Format issue?</strong> If we cannot accurately parse your bank statement format, email hello@statementflow.win with your order ID within 14 days of purchase for a full refund or free template tuning.
             </span>
           </div>
 
@@ -429,8 +429,8 @@ export function CheckoutModal({
               <CheckCircle2 className="size-4 shrink-0 text-[#0066cc]" />
               <span>
                 {plan === "business"
-                  ? "Unlimited firm seats + white-glove tuning on tricky bank PDFs"
-                  : "Unlimited batch PDF statements & scanned Vision OCR"}
+                  ? "Bank template tuning for the agreed pilot scope"
+                  : "Unlimited batch PDF conversion · Vision OCR for scans"}
               </span>
             </li>
             <li className="flex items-center gap-2">
@@ -439,7 +439,7 @@ export function CheckoutModal({
             </li>
             <li className="flex items-center gap-2">
               <CheckCircle2 className="size-4 shrink-0 text-[#0066cc]" />
-              <span>Instant cross-device activation link + 14-day refund guarantee</span>
+              <span>Batch merging and scan OCR send text or page images to the cloud.</span>
             </li>
           </ul>
 
@@ -468,7 +468,7 @@ export function CheckoutModal({
 
           <div className="flex flex-col items-center gap-1.5 pt-1 text-center text-xs text-[#494b52]">
             <span>
-              Global VAT / Sales Tax handled automatically by Creem.io.
+              Creem.io is the merchant of record.
             </span>
             {onOpenRestore && (
               <button
@@ -479,7 +479,7 @@ export function CheckoutModal({
                 }}
                 className="font-semibold text-[#0066cc] hover:underline cursor-pointer"
               >
-                Already purchased? Restore Pro or activate team seat →
+                Already purchased? Restore license or activate team seat →
               </button>
             )}
           </div>
@@ -573,7 +573,7 @@ export function RestoreLicenseModal({
               Restore StatementFlow License
             </h2>
             <p className="mt-1 text-xs text-[#494b52]">
-              Switched computers, cleared browser storage, or onboarding a bookkeeping colleague? Unlock your Pro or Firm Pilot license here.
+              Switched computers, cleared browser storage, or onboarding a bookkeeping colleague? Unlock your personal or Firm Pilot license here.
             </p>
           </div>
           <button

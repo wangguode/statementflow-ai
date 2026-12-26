@@ -1,15 +1,38 @@
 import React from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
-import Image from "next/image";
 import { notFound } from "next/navigation";
-import { ArrowUpRight, ShieldCheck } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { PSEO_BANK_ENTRIES, findPseoBankBySlug } from "@/lib/pseo-banks";
-import { findSampleById } from "@/lib/samples";
+import type { PseoBankEntry } from "@/lib/pseo-banks";
+import { FAQ_ITEMS } from "@/components/statement-copy";
+import { StatementExample } from "@/components/statement-example";
 import { BankQuickDropzone } from "@/components/bank-quick-dropzone";
+import { WorkspaceBankLink } from "@/components/workspace-bank-link";
 
 interface PageProps {
   params: Promise<{ slug: string }>;
+}
+
+const exportChecks = {
+  "Excel (.xlsx)": "Open Transactions and compare the rows with your source. Use Reconciliation to check the opening and closing balances when available.",
+  CSV: "Check the signed amount against the debit and credit columns. Map either the signed amount or the separate columns, not both.",
+  "QuickBooks CSV": "Preview Date, Description and Amount. Check that month and day are in the right order and withdrawals have a minus sign.",
+  "Xero CSV": "Preview *Date, *Amount, Payee, Description and Reference. Check the date order and the signs on money in and money out.",
+};
+
+function guideCopy(bank: PseoBankEntry) {
+  const destination = bank.slug.startsWith("pdf-to-") || bank.slug.endsWith("-csv-converter");
+  const invoice = bank.slug.includes("invoice");
+  const heading = destination
+    ? `Prepare a CSV for ${bank.institutionName}`
+    : `${bank.institutionName} ${invoice ? "invoice" : "statement"} to ${bank.targetFormat}`;
+  const description = destination
+    ? `Start with a text statement. Compare the CSV with the import template in ${bank.institutionName} before you map the columns. This is a file export, not a live connection.`
+    : invoice
+      ? "Try a text invoice and compare the date, line items, taxes and total with the original. A statement balance check cannot validate an invoice."
+      : `Try one ${bank.institutionName} statement with selectable text. Review dates, amounts and balances before exporting to ${bank.targetFormat}. Layouts vary by account and statement period.`;
+  return { heading, description };
 }
 
 export async function generateStaticParams() {
@@ -29,8 +52,8 @@ export async function generateMetadata({
     };
   }
 
-  const title = `Convert ${bank.institutionName} PDF to ${bank.targetFormat} | StatementFlow`;
-  const description = bank.heroSubheadline;
+  const { heading, description } = guideCopy(bank);
+  const title = `${heading} | StatementFlow`;
 
   return {
     title,
@@ -43,20 +66,11 @@ export async function generateMetadata({
       description,
       type: "website",
       url: `/convert/${bank.slug}`,
-      images: [
-        {
-          url: "/og-statementflow.png",
-          width: 1200,
-          height: 630,
-          alt: `${bank.institutionName} Statement Converter — StatementFlow AI`,
-        },
-      ],
     },
     twitter: {
-      card: "summary_large_image",
+      card: "summary",
       title,
       description,
-      images: ["/og-statementflow.png"],
     },
   };
 }
@@ -68,14 +82,14 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
     notFound();
   }
 
-  const preset = findSampleById(bank.recommendedSampleId);
+  const { heading, description } = guideCopy(bank);
 
   // Google Rich Results 结构化数据（SoftwareApplication + FAQPage）
   const jsonLd = [
     {
       "@context": "https://schema.org",
       "@type": "SoftwareApplication",
-      name: `StatementFlow ${bank.institutionName} to ${bank.targetFormat} Converter`,
+      name: "StatementFlow AI",
       applicationCategory: "FinanceApplication",
       operatingSystem: "Web",
       offers: [
@@ -87,7 +101,7 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
         },
         {
           "@type": "Offer",
-          name: "StatementFlow Pro Lifetime Unlock",
+          name: "StatementFlow full export license",
           price: "29.00",
           priceCurrency: "USD",
         },
@@ -98,12 +112,12 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
           priceCurrency: "USD",
         },
       ],
-      description: bank.heroSubheadline,
+      description,
     },
     {
       "@context": "https://schema.org",
       "@type": "FAQPage",
-      mainEntity: bank.specificFaqs.map((item) => ({
+      mainEntity: FAQ_ITEMS.map((item) => ({
         "@type": "Question",
         name: item.q,
         acceptedAnswer: {
@@ -139,202 +153,77 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
             className="hidden items-center gap-8 text-base font-medium lg:flex"
           >
             <Link href="/#workbench" className="opacity-80 hover:opacity-100">
-              Live Studio
+              Workspace
             </Link>
             <Link
               href="/#how-it-works"
               className="opacity-80 hover:opacity-100"
             >
-              Verification Method
+              How it works
             </Link>
             <Link href="/#pricing" className="opacity-80 hover:opacity-100">
               Plans
             </Link>
             <a href="#other-banks" className="opacity-80 hover:opacity-100">
-              All Converters
+              All guides
             </a>
           </nav>
 
-          <Link
-            href={`/?bank=${bank.slug}#workbench`}
+          <WorkspaceBankLink
+            bankSlug={bank.slug}
             className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#0066cc] px-4 py-2 text-sm font-semibold text-white"
           >
-            <span>Open {bank.shortName}</span>
+            <span>Workspace</span>
             <ArrowUpRight className="size-4" />
-          </Link>
+          </WorkspaceBankLink>
         </div>
       </header>
 
       <main className="overflow-x-clip">
-        {/* Chapter 1: Hero */}
-        <section className="bg-[#f5f5f7] pt-12 pb-16 text-[#111215] lg:pt-20 lg:pb-24">
-          <div className="sf-wrap">
-            <div className="grid grid-cols-1 items-end gap-10 lg:grid-cols-12">
-              <div className="lg:col-span-8">
-                <h1 className="sf-display text-[#111215]">
-                  {bank.heroHeadline}
-                </h1>
-                <p className="sf-lead mt-6 text-[#494b52]">
-                  {bank.heroSubheadline}
-                </p>
-                <div className="mt-8 flex flex-wrap items-center gap-4">
-                  <Link
-                    href={`/?bank=${bank.slug}#workbench`}
-                    className="sf-btn inline-flex min-h-11 items-center gap-2 rounded-lg bg-[#0066cc] px-6 py-3 text-base font-semibold text-white"
-                  >
-                    <span>
-                      Launch Studio with {bank.institutionName} Preset
-                    </span>
-                    <ArrowUpRight className="size-4" />
-                  </Link>
-                  <Link
-                    href="/#pricing"
-                    className="sf-btn inline-flex min-h-11 items-center gap-2 rounded-lg bg-[#e8e8ed] px-5 py-3 text-base font-medium text-[#111215]"
-                  >
-                    <span>View Pro & Firm Plans</span>
-                  </Link>
-                </div>
+        <section className="py-12 lg:py-20">
+          <div className="sf-wrap grid items-center gap-10 lg:grid-cols-12">
+            <div className="min-w-0 lg:col-span-8">
+              <p className="mb-4 text-xs font-semibold tracking-widest text-blue-700 uppercase">Conversion guide · {bank.targetFormat}</p>
+              <h1 className="text-4xl font-semibold tracking-tight text-balance [overflow-wrap:anywhere] sm:text-5xl lg:text-6xl">
+                {heading}
+              </h1>
+              <p className="mt-5 max-w-2xl text-lg leading-relaxed text-slate-700">{description}</p>
+              <div className="mt-7 flex flex-wrap items-center gap-5 text-sm font-semibold">
+                <a href="#example" className="rounded-lg bg-[#111215] px-5 py-3 text-white hover:bg-blue-700">Try a sample statement</a>
+                <Link href="/#pricing" className="text-blue-700 hover:underline">View pricing</Link>
               </div>
-
-              <BankQuickDropzone
-                bankSlug={bank.slug}
-                institutionName={bank.institutionName}
-                targetFormat={bank.targetFormat}
-              />
             </div>
+            <BankQuickDropzone bankSlug={bank.slug} targetFormat={bank.targetFormat} />
+          </div>
+        </section>
+        <section className="bg-white py-14 lg:py-20">
+          <div className="sf-wrap">
+            <h2 className="text-3xl font-semibold tracking-tight sm:text-4xl">Check your {bank.targetFormat} export</h2>
+            <p className="mt-4 max-w-2xl text-base leading-relaxed text-slate-700">{exportChecks[bank.targetFormat]}</p>
+            <StatementExample />
           </div>
         </section>
 
-        {/* Chapter 2: Obsidian Studio - Statement Quirk & Sample Preview */}
-        <section className="bg-[#0a0b0e] py-16 text-[#f5f5f7] lg:py-24">
-          <div className="sf-wrap">
-            <div className="grid grid-cols-1 items-start gap-10 lg:grid-cols-12">
-              <div className="lg:col-span-6">
-                <h2 className="sf-head text-white">Engineered for accuracy.</h2>
-                <div className="mt-4 text-base font-semibold text-white">
-                  {bank.statementQuirkTitle}
-                </div>
-                <p className="mt-3 text-base text-[#a0a6b5]">
-                  {bank.statementQuirkDescription}
-                </p>
-
-                <div className="mt-8 rounded-xl bg-[#141720] p-6">
-                  <div className="text-base font-semibold text-white">
-                    Supported {bank.institutionName} Documents
-                  </div>
-                  <ul className="mt-4 space-y-2.5 text-sm text-[#d5d9e2]">
-                    {bank.supportedAccountTypes.map((acct) => (
-                      <li key={acct} className="flex items-center gap-2.5">
-                        <ShieldCheck className="size-4 shrink-0 text-[#0066cc]" />
-                        <span>{acct}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              <div data-ui="bank-preview" className="ui-surface p-6 lg:col-span-6">
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-base font-semibold text-white">
-                      Sample Output Preview ({bank.defaultCurrency})
-                    </div>
-                    <div className="text-sm text-[#9ca3b5]">
-                      Pre-configured for {bank.institutionName}
-                    </div>
-                  </div>
-                  <Link
-                    href={`/?bank=${bank.slug}#workbench`}
-                    className="sf-btn inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#0066cc] px-4 py-2 text-sm font-semibold text-white"
-                  >
-                    <span>Edit in Live Studio</span>
-                    <ArrowUpRight className="size-4" />
-                  </Link>
-                </div>
-
-                <pre className="ui-input mt-4 max-h-[260px] overflow-x-auto overflow-y-auto p-4 text-sm leading-relaxed tabular-nums text-[#d5d9e2]">
-                  {preset?.rawPreviewText}
-                </pre>
-
-                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                  {bank.extractedColumns.slice(0, 3).map((col) => (
-                    <div key={col} className="ui-tile p-3 text-sm text-white">
-                      {col}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Chapter 3: Architectural Stone - Archival Proof & Extracted Schema */}
-        <section className="bg-[#e4e3df] py-16 text-[#141413] lg:py-24">
-          <div className="sf-wrap">
-            <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12">
-              <figure className="lg:col-span-6">
-                <div className="overflow-hidden rounded-xl bg-[#141413]">
-                  <Image
-                    src="/assets/blythe-house-ledger-room-1924.jpg"
-                    alt="Historical ledger verification hall at Blythe House, 1924"
-                    width={1920}
-                    height={1440}
-                    unoptimized
-                    className="sf-archival-img aspect-[4/3] w-full"
-                  />
-                </div>
-                <figcaption className="mt-3 text-sm text-[#4a4944]">
-                  Archival ledger verification standards applied to modern{" "}
-                  {bank.institutionName} digital statements.
-                </figcaption>
-              </figure>
-
-              <div className="lg:col-span-6">
-                <h2 className="sf-head text-[#141413]">
-                  Five verified columns.
-                </h2>
-                <p className="mt-4 text-base text-[#4a4944]">
-                  Every {bank.institutionName} upload is normalized into a
-                  consistent 5-column accounting structure ready for{" "}
-                  {bank.targetFormat}.
-                </p>
-                <ul className="mt-6 space-y-3 text-base font-medium text-[#141413]">
-                  {bank.extractedColumns.map((col) => (
-                    <li
-                      key={col}
-                      className="rounded-xl bg-[#d7d6d2] px-5 py-3.5"
-                    >
-                      {col}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Chapter 4: Deep Slate - Specific Bank FAQ */}
         <section className="bg-[#151921] py-16 text-[#f5f5f7] lg:py-24">
           <div className="sf-wrap">
             <div className="grid grid-cols-1 items-start gap-10 lg:grid-cols-12">
               <div className="lg:col-span-4">
-                <h2 className="sf-head text-white">Bank questions.</h2>
+                <h2 className="sf-head text-white">Before you export</h2>
                 <p className="mt-4 text-base text-[#a0a6b5]">
-                  Specific details on converting {bank.institutionName}{" "}
-                  statements into {bank.targetFormat}.
+                  What runs locally, when data is sent and how to check your results.
                 </p>
               </div>
 
               <div className="space-y-3 lg:col-span-8">
-                {bank.specificFaqs.map((faq, idx) => (
+                {FAQ_ITEMS.map((faq, idx) => (
                   <details
                     key={faq.q}
                     open={idx === 0}
-                    className="rounded-xl bg-[#1e2430] p-6 text-[#f5f5f7] open:bg-[#0066cc] open:text-white"
+                    className="group rounded-xl bg-[#1e2430] p-6 text-[#f5f5f7] open:bg-[#0066cc] open:text-white"
                   >
                     <summary className="flex cursor-pointer list-none items-center justify-between gap-4 text-base font-semibold">
                       <span>{faq.q}</span>
-                      <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-[#0a0b0e]/25 text-base tabular-nums">
+                      <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-[#0a0b0e]/25 text-base tabular-nums group-open:rotate-45">
                         +
                       </span>
                     </summary>
@@ -357,11 +246,10 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
         <div className="sf-wrap">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div className="text-base font-semibold text-white">
-              Related {bank.region} & Popular Converters
+              Related guides · {bank.region}
             </div>
             <span className="text-xs text-[#8b92a5]">
-              {PSEO_BANK_ENTRIES.length} global banks & accounting formats
-              supported
+              {PSEO_BANK_ENTRIES.length} conversion guides
             </span>
           </div>
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
@@ -387,7 +275,7 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
           <details className="mt-4 rounded-xl border border-[#222733] bg-[#101319] p-4">
             <summary className="cursor-pointer select-none text-sm font-medium text-[#c5cad6] hover:text-white">
               View full directory of all {PSEO_BANK_ENTRIES.length} bank &
-              accounting converters
+              accounting guides
             </summary>
             <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
               {PSEO_BANK_ENTRIES.map((item) => (
@@ -410,9 +298,9 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
           </details>
 
           <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-6 text-xs text-[#8b92a5]">
-            <span>StatementFlow AI · Zero-Retention Bank Statement Reconciliation</span>
+            <span>StatementFlow AI · Statement conversion</span>
             <div className="flex flex-wrap items-center gap-5">
-              <Link href="/" className="hover:text-white">Live Studio</Link>
+              <Link href="/" className="hover:text-white">Workspace</Link>
               <Link href="/tools/quickbooks-csv-fixer" className="hover:text-white">CSV Fixer</Link>
               <Link href="/tools/ofx-qbo-to-csv" className="hover:text-white">OFX Converter</Link>
               <Link href="/privacy" className="hover:text-white">Privacy Policy</Link>
@@ -422,13 +310,13 @@ export default async function BankConverterLandingPage({ params }: PageProps) {
 
           <div className="mt-10 flex flex-wrap items-center justify-between gap-4 text-sm text-[#8b92a5]">
             <span>
-              StatementFlow Financial Engineering · Deterministic Ledger Studio
+              StatementFlow AI
             </span>
             <Link
               href="/"
               className="inline-flex min-h-8 items-center text-white underline"
             >
-              Return to Main Studio
+              Back to home
             </Link>
           </div>
         </div>

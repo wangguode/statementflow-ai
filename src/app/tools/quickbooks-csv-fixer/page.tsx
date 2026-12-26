@@ -4,7 +4,7 @@ import CsvFixerClient from "./client";
 const title =
   "QuickBooks & Xero CSV Import Fixer — Clean Bank CSV Errors Locally | StatementFlow";
 const description =
-  "Fix QuickBooks Online & Xero bank CSV import errors 100% locally in your browser. Auto-normalize dates (MM/DD/YYYY or DD/MM/YYYY), merge split Debit/Credit columns, strip currency symbols, invert credit card signs, and export clean 3-col QuickBooks or 5-col Xero CSV.";
+  "Review bank CSV files in your browser. Check dates and debit signs, combine columns and preview up to 20 export rows free for QuickBooks or Xero.";
 
 export const metadata: Metadata = {
   title,
@@ -17,13 +17,11 @@ export const metadata: Metadata = {
     description,
     url: "/tools/quickbooks-csv-fixer",
     type: "website",
-    images: [{ url: "/og-statementflow.png", width: 1200, height: 630 }],
   },
   twitter: {
-    card: "summary_large_image",
+    card: "summary",
     title,
     description,
-    images: ["/og-statementflow.png"],
   },
   robots: {
     index: true,

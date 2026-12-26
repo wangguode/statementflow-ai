@@ -200,6 +200,58 @@ async function ensureSfTables(env: Env): Promise<void> {
   }
 }
 
+// Creem 结账创建防护：仅允许 statementflow.win / www.statementflow.win 的 Origin/Referer，按 IP 收紧限流，并记录每次成功创建的结账会话。
+const SF_CHECKOUT_ORIGINS = ["https://statementflow.win", "https://www.statementflow.win"];
+const SF_CHECKOUT_RATE_PER_MINUTE = 6;
+
+function sfCheckoutOriginAllowed(request: Request): boolean {
+  const origin = (request.headers.get("Origin") || "").trim();
+  const check = (value: string): boolean => {
+    if (SF_CHECKOUT_ORIGINS.includes(value)) return true;
+    try {
+      const u = new URL(value);
+      return u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1");
+    } catch {
+      return false;
+    }
+  };
+  if (origin) return check(origin);
+  const referer = (request.headers.get("Referer") || "").trim();
+  if (!referer) return false;
+  try {
+    return check(new URL(referer).origin);
+  } catch {
+    return false;
+  }
+}
+
+function classifySfCheckoutUa(ua: string): string {
+  const u = ua.toLowerCase();
+  if (!u) return "unknown";
+  if (u.includes("googlebot") || u.includes("google-inspectiontool") || u.includes("googleother")) return "googlebot";
+  if (u.includes("bingbot") || u.includes("bingpreview")) return "bingbot";
+  if (/(bot|crawl|spider|slurp|curl|wget|python-requests|python-urllib|httpclient|headless|axios|node-fetch|go-http)/.test(u)) return "bot";
+  return "browser";
+}
+
+async function logSfCheckoutSessionCreated(env: Env, request: Request, plan: string, hasEmail: boolean): Promise<void> {
+  const country = (request.headers.get("cf-ipcountry") || "XX").slice(0, 8);
+  const uaClass = classifySfCheckoutUa(request.headers.get("User-Agent") || "");
+  const meta = JSON.stringify({ site: "statementflow", plan, ua_class: uaClass, has_email: hasEmail }).slice(0, 480);
+  console.log(JSON.stringify({ event: "checkout_session_created", site: "statementflow", plan, country, ua_class: uaClass, has_email: hasEmail }));
+  if (!env.DB) return;
+  try {
+    await ensureSfTables(env);
+    await env.DB.prepare(
+      "INSERT INTO sf_funnel_events (event, country, meta_json) VALUES ('checkout_session_created', ?1, ?2)"
+    )
+      .bind(country, meta)
+      .run();
+  } catch {
+    // 日志失败不影响结账
+  }
+}
+
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -268,9 +320,17 @@ async function verifyCreemSignature(
   return timingSafeEqualHex(signature.toLowerCase(), expectedHex);
 }
 
+// Only a test key selects the isolated API. No client-controlled base URL.
+function creemApi(key: string): string {
+  return key.startsWith("creem_test_") ? "https://test-api.creem.io/v1" : "https://api.creem.io/v1";
+}
+
 async function handleCheckout(request: Request, env: Env): Promise<Response> {
+  if (!sfCheckoutOriginAllowed(request)) {
+    return jsonResponse({ error: "Checkout requests must come from statementflow.win." }, 403);
+  }
   const ip = getClientIp(request);
-  if (!checkEdgeRateLimit(ip, "checkout", 15, 60_000)) {
+  if (!checkEdgeRateLimit(ip, "checkout", SF_CHECKOUT_RATE_PER_MINUTE, 60_000)) {
     return jsonResponse({ error: "Too many checkout requests. Please wait a moment." }, 429);
   }
   try {
@@ -342,7 +402,8 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
         creemPayload.customer = { email: customerEmail };
       }
 
-      const creemRes = await fetch("https://api.creem.io/v1/checkouts", {
+      const creemRes = await fetch(`${creemApi(creemApiKey)}/checkouts`, {
+        redirect: "manual",
         method: "POST",
         headers: {
           "x-api-key": creemApiKey,
@@ -354,6 +415,7 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
       if (creemRes.ok) {
         const data = (await creemRes.json()) as { checkout_url?: string };
         if (data.checkout_url) {
+          await logSfCheckoutSessionCreated(env, request, plan, Boolean(customerEmail));
           return jsonResponse({
             mode: "live_redirect",
             gateway: "Creem.io",
@@ -405,6 +467,120 @@ function isAllowedSfOriginOrReferer(rawHeader: string): boolean {
   }
 }
 
+type CreemReference = string | { id?: string };
+
+function creemId(value?: CreemReference): string {
+  return String(typeof value === "string" ? value : value?.id || "").trim();
+}
+
+type CreemPayment = {
+  id?: string; mode?: string; type?: string; status?: string; order?: CreemReference;
+  amount_paid?: number; refunded_amount?: number; amount_refunded?: number;
+};
+
+function isPartialRefund(status?: string) {
+  return status === "partially_refunded" || status === "partialRefund";
+}
+
+function inconsistentRefund(payment: CreemPayment) {
+  if (payment.status !== "refunded" || payment.amount_paid == null) return false;
+  return [payment.refunded_amount, payment.amount_refunded].some(
+    (total) => total != null && (!Number.isSafeInteger(total) || total <= 0 || total !== payment.amount_paid)
+  );
+}
+
+// A successful refund can be a partial installment. Resolve the original payment,
+// not the refund's own ID, the last installment amount or a customer's email.
+async function lookupPayment(key: string, order: string, checkout: string, transaction: string) {
+  const mode = key.startsWith("creem_test_") ? "test" : "prod";
+  const signal = AbortSignal.timeout(5000);
+  async function read<T>(path: string): Promise<T> {
+    const res = await fetch(`${creemApi(key)}/${path}`, {
+      headers: { "x-api-key": key }, redirect: "manual", signal,
+    });
+    if (!res.ok) throw new Error("Payment lookup unavailable");
+    return await res.json() as T;
+  }
+  if (checkout) {
+    const session = await read<{ id?: string; mode?: string; order?: string | {
+      id?: string; mode?: string; transaction?: CreemReference;
+    } }>(`checkouts?checkout_id=${encodeURIComponent(checkout)}`);
+    const ref = creemId(session.order);
+    if (session.id !== checkout || session.mode !== mode || !ref.startsWith("ord_") || (order && ref !== order)) return;
+    order = ref;
+    if (typeof session.order === "object" && session.order) {
+      if (session.order.mode && session.order.mode !== mode) return;
+      const tx = creemId(session.order.transaction);
+      if (transaction && tx && transaction !== tx) return;
+      transaction ||= tx;
+    }
+  }
+  let payment: CreemPayment;
+  if (transaction) {
+    payment = await read<CreemPayment>(`transactions?transaction_id=${encodeURIComponent(transaction)}`);
+    if (payment.id !== transaction) return;
+  } else {
+    if (!order.startsWith("ord_")) return;
+    const result = await read<{ items?: CreemPayment[]; pagination?: { total_records?: number } }>(
+      `transactions/search?order_id=${encodeURIComponent(order)}`
+    );
+    if (!Array.isArray(result.items) || result.items.length !== 1 || result.pagination?.total_records !== 1) return;
+    payment = result.items[0];
+    if (!creemId(payment) || payment.type !== "payment") return;
+  }
+  const resolved = creemId(payment.order);
+  if (payment.mode !== mode || !resolved.startsWith("ord_") || (order && order !== resolved)) return;
+  if (payment.type && payment.type !== "payment") return;
+  return { order: resolved, status: payment.status, inconsistent: inconsistentRefund(payment) };
+}
+
+// ?1 is the checkout (or the only known order ID), ?2 the provider order reference.
+// Never match unrelated payments on an empty reference or a shared customer email.
+const SF_ORDER_MATCH = `order_id IN (?1, NULLIF(?2, ''))
+  OR (order_ref != '' AND order_ref IN (?1, ?2))`;
+const SF_CANONICAL_ORDER = `SELECT order_id FROM sf_orders WHERE ${SF_ORDER_MATCH}
+  ORDER BY (status = 'refunded') DESC, (order_id = ?1) DESC LIMIT 1`;
+
+async function recordPaidOrder(
+  db: NonNullable<Env["DB"]>,
+  orderId: string,
+  orderRef: string,
+  email: string,
+  plan: string,
+  amountUsd: number,
+  source: "webhook" | "claim"
+) {
+  // Resolve aliases, guard the transition and claim once in the same SQLite write.
+  // A rejected UPSERT returns no row: never issue a fallback token or send mail.
+  return db.prepare(
+    `INSERT INTO sf_orders
+       (order_id, order_ref, customer_email, plan, amount_usd, status, restore_token, claimed_at)
+     VALUES (COALESCE((${SF_CANONICAL_ORDER}), ?1), ?2, ?3, ?4, ?5, 'completed', ?6,
+             CASE WHEN ?7 = 1 THEN datetime('now') ELSE '' END)
+     ON CONFLICT(order_id) DO UPDATE SET
+       order_ref = COALESCE(NULLIF(?2, ''), sf_orders.order_ref),
+       customer_email = COALESCE(NULLIF(?3, ''), sf_orders.customer_email),
+       restore_token = COALESCE(NULLIF(sf_orders.restore_token, ''), excluded.restore_token),
+       claimed_at = COALESCE(NULLIF(sf_orders.claimed_at, ''), excluded.claimed_at)
+     WHERE sf_orders.status = 'completed'
+       AND (?7 = 0 OR datetime(COALESCE(NULLIF(sf_orders.claimed_at, ''), sf_orders.created_at))
+                       > datetime('now', '-15 minutes'))
+     RETURNING order_id, restore_token, email_sent, founder_notified, customer_email`
+  )
+    .bind(
+      orderId, orderRef, email, plan, amountUsd,
+      `sf_lic_${crypto.randomUUID().replace(/-/g, "")}`,
+      source === "claim" ? 1 : 0
+    )
+    .first<{
+      order_id: string;
+      restore_token: string;
+      email_sent: number;
+      founder_notified: number;
+      customer_email: string;
+    }>();
+}
+
 async function handleWebhook(request: Request, env: Env): Promise<Response> {
   const rawBody = await request.text();
   const signature = request.headers.get("creem-signature") || "";
@@ -429,7 +605,12 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
       customer?: { email?: string } | string;
       customer_email?: string;
       metadata?: { plan?: string; email?: string };
-      order?: { id?: string; amount?: number } | string;
+      object?: string;
+      checkout?: string | { id?: string; order?: CreemReference };
+      status?: string;
+      mode?: string;
+      transaction?: string | CreemPayment;
+      order?: { id?: string; amount?: number; status?: string } | string;
       amount?: number;
     };
   };
@@ -444,142 +625,139 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ received: true, ignored: true, reason: "missing_event_type" });
   }
 
-  if (env.DB) {
-    await ensureSfTables(env);
-    try {
-      const obj = event.object || {};
-      const rawObjId = String(obj.id || event.id || "").trim();
-      const orderRef =
-        typeof obj.order === "string"
-          ? obj.order.trim()
-          : String(obj.order?.id || "").trim();
-      const orderId = rawObjId || orderRef || `sf_ord_${Date.now()}`;
-      const email = String(
-        (typeof obj.customer === "object" ? obj.customer?.email : "") ||
-          obj.customer_email ||
-          obj.metadata?.email ||
-          ""
+  if (!env.DB) return jsonResponse({ error: "Order storage unavailable" }, 503);
+  await ensureSfTables(env);
+  try {
+    const obj = event.object || {};
+    const test = env.CREEM_API_KEY?.trim().startsWith("creem_test_");
+    if (obj.mode && obj.mode !== (test ? "test" : "prod")) {
+      return jsonResponse({ error: "Unexpected payment environment" }, 400);
+    }
+    const orderId = creemId(obj);
+    const references = [
+      creemId(obj.order),
+      creemId(typeof obj.transaction === "object" ? obj.transaction?.order : undefined),
+      creemId(typeof obj.checkout === "object" ? obj.checkout?.order : undefined),
+    ].filter(Boolean);
+    let orderRef = references[0] || "";
+    const email = String(
+      (typeof obj.customer === "object" ? obj.customer?.email : "") ||
+        obj.customer_email ||
+        obj.metadata?.email ||
+        ""
+    )
+      .trim()
+      .toLowerCase();
+    const plan = obj.metadata?.plan === "business" ? "business" : "pro";
+    const rawCents =
+      (typeof obj.order === "object" ? obj.order?.amount : undefined) ||
+      obj.amount ||
+      (plan === "business" ? 19900 : 2900);
+    const amountUsd = Math.round(rawCents / 100);
+
+    const isRefund = evt === "refund.created";
+    const isDispute = evt === "dispute.created";
+    const isPositivePaid = evt === "checkout.completed" && obj.status === "completed" &&
+      obj.object === "checkout" && orderId && orderRef &&
+      typeof obj.order === "object" && obj.order?.status === "paid";
+    if (isRefund || isDispute) {
+      const tx = typeof obj.transaction === "object" ? obj.transaction : undefined;
+      if (isRefund && (obj.status !== "succeeded" || isPartialRefund(tx?.status))) {
+        return jsonResponse({ received: true, ignored: true });
+      }
+      const txId = creemId(obj.transaction);
+      const checkoutId = creemId(obj.checkout);
+      const retry = () => jsonResponse({ error: "Transaction not confirmed" }, 503);
+      if (new Set(references).size > 1 || (tx?.mode && tx.mode !== (test ? "test" : "prod"))) return retry();
+      if (!orderRef && !checkoutId && !txId) return jsonResponse({ error: "Missing payment reference" }, 400);
+      const stalePayment = tx?.status === "paid" && Boolean(txId);
+      if (isRefund && tx && (inconsistentRefund(tx) || (tx.status && tx.status !== "refunded" && !stalePayment))) return retry();
+      const needLookup = isRefund ? stalePayment || !tx?.status || !orderRef : txId && !orderRef && !checkoutId;
+      if (needLookup) {
+        const key = env.CREEM_API_KEY?.trim();
+        if (!key) return retry();
+        try {
+          const payment = await lookupPayment(key, orderRef, checkoutId, txId);
+          if (!payment || payment.inconsistent) return retry();
+          if (isRefund && isPartialRefund(payment.status)) return jsonResponse({ received: true, ignored: true });
+          if (payment.status !== (isRefund ? "refunded" : "chargeback")) return retry();
+          orderRef = payment.order;
+        } catch { return retry(); }
+      }
+      // A refund's own ID is not a checkout ID. Persist a terminal row even if
+      // completion hasn't arrived yet; revoke every matching legacy alias too.
+      const paymentId = checkoutId || orderRef;
+      if (!paymentId) return jsonResponse({ error: "Missing payment reference" }, 400);
+      await env.DB.prepare(
+        `INSERT INTO sf_orders (order_id, order_ref, status, plan, amount_usd)
+         SELECT order_id, ?2, 'refunded', ?3, ?4 FROM sf_orders WHERE ${SF_ORDER_MATCH}
+         UNION ALL
+         SELECT ?1, ?2, 'refunded', ?3, ?4 WHERE NOT EXISTS
+           (SELECT 1 FROM sf_orders WHERE ${SF_ORDER_MATCH})
+         ON CONFLICT(order_id) DO UPDATE SET status = 'refunded',
+           order_ref = COALESCE(NULLIF(sf_orders.order_ref, ''), excluded.order_ref)`
       )
-        .trim()
-        .toLowerCase();
-      const plan = obj.metadata?.plan === "business" ? "business" : "pro";
-      const rawCents =
-        (typeof obj.order === "object" ? obj.order?.amount : undefined) ||
-        obj.amount ||
-        (plan === "business" ? 19900 : 2900);
-      const amountUsd = Math.round(rawCents / 100);
+        .bind(paymentId, orderRef, plan, amountUsd)
+        .run();
+    } else if (isPositivePaid) {
+      const saved = await recordPaidOrder(env.DB, orderId, orderRef, email, plan, amountUsd, "webhook");
+      if (!saved) return jsonResponse({ received: true, ignored: true, eventType: evt });
+      const canonicalOrderId = saved.order_id;
+      const activeToken = saved.restore_token;
+      const effectiveEmail = saved.customer_email;
+      const activateUrl = `https://statementflow.win/?restore_token=${encodeURIComponent(activeToken)}`;
 
-      const isRefundOrCancel = /refund|cancel|dispute|chargeback|revok/.test(evt);
-      const isPositivePaid =
-        !isRefundOrCancel &&
-        !/created|pending|expired|failed|past_due/.test(evt) &&
-        /completed|paid|succeeded|active/.test(evt);
-
-      if (isRefundOrCancel) {
-        await env.DB.prepare(
-          `UPDATE sf_orders SET status = 'refunded'
-           WHERE order_id = ?1 OR (order_ref != '' AND (order_ref = ?1 OR order_ref = ?2))`
-        )
-          .bind(orderId, orderRef || orderId)
-          .run();
-      } else if (isPositivePaid) {
-        const existingMatch = await env.DB.prepare(
-          `SELECT order_id, restore_token, email_sent, founder_notified, customer_email
-           FROM sf_orders
-           WHERE order_id = ?1 OR (?2 != '' AND (order_id = ?2 OR order_ref = ?2 OR order_ref = ?1))
-           LIMIT 1`
-        )
-          .bind(orderId, orderRef)
-          .first<{
-            order_id: string;
-            restore_token: string;
-            email_sent?: number;
-            founder_notified?: number;
-            customer_email?: string;
-          }>();
-
-        const canonicalOrderId = existingMatch?.order_id || orderId;
-        const restoreToken =
-          existingMatch?.restore_token || `sf_lic_${crypto.randomUUID().replace(/-/g, "")}`;
-
-        await env.DB.prepare(
-          `INSERT INTO sf_orders (order_id, order_ref, customer_email, plan, amount_usd, status, restore_token)
-           VALUES (?1, ?2, ?3, ?4, ?5, 'completed', ?6)
-           ON CONFLICT(order_id) DO UPDATE SET
-             status = 'completed',
-             order_ref = COALESCE(NULLIF(?2, ''), sf_orders.order_ref),
-             customer_email = COALESCE(NULLIF(?3, ''), sf_orders.customer_email)`
-        )
-          .bind(canonicalOrderId, orderRef, email, plan, amountUsd, restoreToken)
-          .run();
-
-        const saved = await env.DB.prepare(
-          `SELECT restore_token, email_sent, founder_notified, customer_email FROM sf_orders WHERE order_id = ?1 LIMIT 1`
-        )
-          .bind(canonicalOrderId)
-          .first<{
-            restore_token: string;
-            email_sent?: number;
-            founder_notified?: number;
-            customer_email?: string;
-          }>();
-
-        const activeToken = saved?.restore_token || restoreToken;
-        const effectiveEmail = email || saved?.customer_email || "";
-        const activateUrl = `https://statementflow.win/?restore_token=${encodeURIComponent(activeToken)}`;
-
-        if (effectiveEmail && Number(saved?.email_sent || 0) === 0) {
-          const sentCustomer = await sendSfEmail(env, {
-            to: effectiveEmail,
-            subject:
-              plan === "business"
-                ? "Your StatementFlow Firm Pilot ($199) License & Team Activation Link"
-                : "Your StatementFlow AI Pro ($29) Lifetime License & Multi-Device Link",
-            text: [
-              "Thank you for choosing StatementFlow AI!",
-              "",
-              `Plan Unlocked: ${plan === "business" ? "14-Day Boutique Firm Pilot (Unlimited Team Seats)" : "StatementFlow AI Pro (Lifetime Unlimited)"}`,
-              `Order Reference: ${orderRef || canonicalOrderId}`,
-              "",
-              "Bookmark or share this 1-click activation link to unlock StatementFlow on any browser, new computer, or team workstation:",
-              activateUrl,
-              "",
-              plan === "business"
-                ? "Firm Pilot Concierge: Reply directly to this email (hello@statementflow.win) with any tricky scanned or regional bank PDFs and we will tune custom QBO/Xero presets within 24 hours."
-                : "Need help at any time? Simply reply to this email (hello@statementflow.win).",
-              "",
-              "— StatementFlow Financial Engineering",
-            ].join("\n"),
-          });
-          if (sentCustomer) {
-            await env.DB.prepare(`UPDATE sf_orders SET email_sent = 1 WHERE order_id = ?1`)
-              .bind(canonicalOrderId)
-              .run();
-          }
-        }
-
-        if (Number(saved?.founder_notified || 0) === 0) {
-          const sentFounder = await sendSfEmail(env, {
-            to: "hello@statementflow.win",
-            subject: `💰 [StatementFlow Paid] $${amountUsd} (${plan.toUpperCase()}) from ${effectiveEmail || "customer"}`,
-            text: [
-              `New Paid Order on StatementFlow AI!`,
-              `- Order ID: ${canonicalOrderId}${orderRef ? ` (${orderRef})` : ""}`,
-              `- Customer: ${effectiveEmail || "(pending email)"}`,
-              `- Plan: ${plan.toUpperCase()} ($${amountUsd})`,
-              `- Activation Link: ${activateUrl}`,
-            ].join("\n"),
-          });
-          if (sentFounder) {
-            await env.DB.prepare(`UPDATE sf_orders SET founder_notified = 1 WHERE order_id = ?1`)
-              .bind(canonicalOrderId)
-              .run();
-          }
+      if (effectiveEmail && Number(saved.email_sent || 0) === 0) {
+        const sentCustomer = await sendSfEmail(env, {
+          to: effectiveEmail,
+          subject:
+            plan === "business"
+              ? "Your StatementFlow Firm Pilot ($199) License & Team Activation Link"
+              : "Your StatementFlow AI Pro ($29) Lifetime License & Multi-Device Link",
+          text: [
+            "Thank you for choosing StatementFlow AI!",
+            "",
+            `Plan Unlocked: ${plan === "business" ? "14-Day Boutique Firm Pilot (Unlimited Team Seats)" : "StatementFlow AI Pro (Lifetime Unlimited)"}`,
+            `Order Reference: ${orderRef || canonicalOrderId}`,
+            "",
+            "Bookmark or share this 1-click activation link to unlock StatementFlow on any browser, new computer, or team workstation:",
+            activateUrl,
+            "",
+            plan === "business"
+              ? "Firm Pilot Concierge: Reply directly to this email (hello@statementflow.win) with any tricky scanned or regional bank PDFs and we will tune custom QBO/Xero presets within 24 hours."
+              : "Need help at any time? Simply reply to this email (hello@statementflow.win).",
+            "",
+            "— StatementFlow Financial Engineering",
+          ].join("\n"),
+        });
+        if (sentCustomer) {
+          await env.DB.prepare(`UPDATE sf_orders SET email_sent = 1 WHERE order_id = ?1`)
+            .bind(canonicalOrderId)
+            .run();
         }
       }
-    } catch {
-      return jsonResponse({ error: "Temporary database error while recording webhook" }, 500);
+
+      if (Number(saved.founder_notified || 0) === 0) {
+        const sentFounder = await sendSfEmail(env, {
+          to: "hello@statementflow.win",
+          subject: `💰 [StatementFlow Paid] $${amountUsd} (${plan.toUpperCase()}) from ${effectiveEmail || "customer"}`,
+          text: [
+            `New Paid Order on StatementFlow AI!`,
+            `- Order ID: ${canonicalOrderId}${orderRef ? ` (${orderRef})` : ""}`,
+            `- Customer: ${effectiveEmail || "(pending email)"}`,
+            `- Plan: ${plan.toUpperCase()} ($${amountUsd})`,
+            `- Activation Link: ${activateUrl}`,
+          ].join("\n"),
+        });
+        if (sentFounder) {
+          await env.DB.prepare(`UPDATE sf_orders SET founder_notified = 1 WHERE order_id = ?1`)
+            .bind(canonicalOrderId)
+            .run();
+        }
+      }
     }
+  } catch {
+    return jsonResponse({ error: "Temporary database error while recording webhook" }, 500);
   }
 
   return jsonResponse({
@@ -804,18 +982,19 @@ async function handleVerifyCheckout(request: Request, env: Env): Promise<Respons
 
   try {
     type CreemVerifyPayload = {
+      mode?: string;
       id?: string;
       status?: string;
       customer?: { email?: string } | string;
       customer_email?: string;
-      order?: { id?: string; amount?: number } | string;
+      order?: { id?: string; amount?: number; status?: string } | string;
       amount?: number;
       metadata?: { plan?: string; email?: string };
     };
     const fetchOnce = async (): Promise<CreemVerifyPayload | null> => {
       const r = await fetch(
-        `https://api.creem.io/v1/checkouts?checkout_id=${encodeURIComponent(checkoutId)}`,
-        { headers: { "x-api-key": creemApiKey } }
+        `${creemApi(creemApiKey)}/checkouts?checkout_id=${encodeURIComponent(checkoutId)}`,
+        { redirect: "manual", headers: { "x-api-key": creemApiKey } }
       );
       if (!r.ok) return null;
       return (await r.json()) as CreemVerifyPayload;
@@ -839,105 +1018,79 @@ async function handleVerifyCheckout(request: Request, env: Env): Promise<Respons
     )
       .trim()
       .toLowerCase();
-    const orderRef =
-      typeof data.order === "string"
-        ? data.order.trim()
-        : String(data.order?.id || "").trim();
+    const orderRef = creemId(data.order);
     const rawCents =
       (typeof data.order === "object" ? data.order?.amount : undefined) ||
       data.amount ||
       (plan === "business" ? 19900 : 2900);
     const amountUsd = Math.round(rawCents / 100);
     let restoreToken = "";
-    let alreadyClaimed = false;
-    if (verified && env.DB && data.id) {
+    if (verified) {
+      if (!data.id || data.id !== checkoutId || !orderRef || typeof data.order !== "object" ||
+          data.order?.status !== "paid" || (data.mode && data.mode !== (creemApiKey.startsWith("creem_test_") ? "test" : "prod"))) {
+        return jsonResponse({ verified: false, status: "unverified" }, 402);
+      }
+      if (!env.DB) return jsonResponse({ verified: false, status: "unavailable" }, 503);
       await ensureSfTables(env);
-      try {
-        const freshToken = `sf_lic_${crypto.randomUUID().replace(/-/g, "")}`;
-        await env.DB.prepare(
-          `INSERT INTO sf_orders (order_id, order_ref, customer_email, plan, amount_usd, status, restore_token)
-           VALUES (?1, ?2, ?3, ?4, ?5, 'completed', ?6)
-           ON CONFLICT(order_id) DO UPDATE SET
-             status = 'completed',
-             order_ref = COALESCE(NULLIF(?2, ''), sf_orders.order_ref),
-             customer_email = COALESCE(NULLIF(?3, ''), sf_orders.customer_email)`
-        )
-          .bind(data.id, orderRef, email, plan, amountUsd, freshToken)
-          .run();
-        const saved = await env.DB.prepare(
-          `SELECT restore_token, email_sent, founder_notified, claimed_at, created_at FROM sf_orders WHERE order_id = ?1 LIMIT 1`
-        )
-          .bind(data.id)
-          .first<{
-            restore_token: string;
-            email_sent?: number;
-            founder_notified?: number;
-            claimed_at?: string;
-            created_at?: string;
-          }>();
-        const actualToken = saved?.restore_token || freshToken;
-        const claimedAtStr = saved?.claimed_at || "";
-        const withinFreshWindow =
-          !claimedAtStr ||
-          Date.now() - new Date(claimedAtStr.replace(" ", "T") + "Z").getTime() < 15 * 60_000;
-        if (withinFreshWindow) {
-          restoreToken = actualToken;
-          if (!claimedAtStr) {
-            await env.DB.prepare(`UPDATE sf_orders SET claimed_at = datetime('now') WHERE order_id = ?1`)
-              .bind(data.id)
-              .run();
-          }
-        } else {
-          alreadyClaimed = true;
+      const saved = await recordPaidOrder(env.DB, data.id, orderRef, email, plan, amountUsd, "claim");
+      if (!saved) {
+        const denied = await env.DB.prepare(
+          `SELECT status, claimed_at FROM sf_orders WHERE order_id = (${SF_CANONICAL_ORDER})`
+        ).bind(data.id, orderRef).first<{ status: string; claimed_at: string }>();
+        if (!denied) return jsonResponse({ verified: false, status: "unavailable" }, 503);
+        return jsonResponse({
+          verified: false,
+          status: denied.status === "completed" ? "claim_expired" : denied.status,
+          alreadyClaimed: Boolean(denied.claimed_at),
+          restoreToken: "",
+          email: "",
+        }, 410);
+      }
+      restoreToken = saved.restore_token;
+      const activateUrl = `https://statementflow.win/?restore_token=${encodeURIComponent(restoreToken)}`;
+      if (email && Number(saved.email_sent || 0) === 0) {
+        const sentCustomer = await sendSfEmail(env, {
+          to: email,
+          subject:
+            plan === "business"
+              ? "Your StatementFlow Firm Pilot ($199) License & Team Activation Link"
+              : "Your StatementFlow AI Pro ($29) Lifetime License & Multi-Device Link",
+          text: [
+            "Thank you for choosing StatementFlow AI!",
+            "",
+            `Plan Unlocked: ${plan === "business" ? "14-Day Boutique Firm Pilot (Unlimited Team Seats)" : "StatementFlow AI Pro (Lifetime Unlimited)"}`,
+            `Order Reference: ${orderRef || data.id}`,
+            "",
+            "Bookmark or share this 1-click activation link to unlock StatementFlow on any browser, new computer, or team workstation:",
+            activateUrl,
+            "",
+            "— StatementFlow Financial Engineering",
+          ].join("\n"),
+        });
+        if (sentCustomer) {
+          await env.DB.prepare(`UPDATE sf_orders SET email_sent = 1 WHERE order_id = ?1`)
+            .bind(saved.order_id)
+            .run();
         }
+      }
 
-        const activateUrl = `https://statementflow.win/?restore_token=${encodeURIComponent(actualToken)}`;
-        if (email && (!saved || Number(saved.email_sent || 0) === 0)) {
-          const sentCustomer = await sendSfEmail(env, {
-            to: email,
-            subject:
-              plan === "business"
-                ? "Your StatementFlow Firm Pilot ($199) License & Team Activation Link"
-                : "Your StatementFlow AI Pro ($29) Lifetime License & Multi-Device Link",
-            text: [
-              "Thank you for choosing StatementFlow AI!",
-              "",
-              `Plan Unlocked: ${plan === "business" ? "14-Day Boutique Firm Pilot (Unlimited Team Seats)" : "StatementFlow AI Pro (Lifetime Unlimited)"}`,
-              `Order Reference: ${orderRef || data.id}`,
-              "",
-              "Bookmark or share this 1-click activation link to unlock StatementFlow on any browser, new computer, or team workstation:",
-              activateUrl,
-              "",
-              "— StatementFlow Financial Engineering",
-            ].join("\n"),
-          });
-          if (sentCustomer) {
-            await env.DB.prepare(`UPDATE sf_orders SET email_sent = 1 WHERE order_id = ?1`)
-              .bind(data.id)
-              .run();
-          }
+      if (Number(saved.founder_notified || 0) === 0) {
+        const sentFounder = await sendSfEmail(env, {
+          to: "hello@statementflow.win",
+          subject: `💰 [StatementFlow Paid] $${amountUsd} (${plan.toUpperCase()}) from ${email || "customer"}`,
+          text: [
+            `New Paid Order on StatementFlow AI!`,
+            `- Order ID: ${data.id}${orderRef ? ` (${orderRef})` : ""}`,
+            `- Customer: ${email || "(pending email)"}`,
+            `- Plan: ${plan.toUpperCase()} ($${amountUsd})`,
+            `- Activation Link: ${activateUrl}`,
+          ].join("\n"),
+        });
+        if (sentFounder) {
+          await env.DB.prepare(`UPDATE sf_orders SET founder_notified = 1 WHERE order_id = ?1`)
+            .bind(saved.order_id)
+            .run();
         }
-
-        if (!saved || Number(saved.founder_notified || 0) === 0) {
-          const sentFounder = await sendSfEmail(env, {
-            to: "hello@statementflow.win",
-            subject: `💰 [StatementFlow Paid] $${amountUsd} (${plan.toUpperCase()}) from ${email || "customer"}`,
-            text: [
-              `New Paid Order on StatementFlow AI!`,
-              `- Order ID: ${data.id}${orderRef ? ` (${orderRef})` : ""}`,
-              `- Customer: ${email || "(pending email)"}`,
-              `- Plan: ${plan.toUpperCase()} ($${amountUsd})`,
-              `- Activation Link: ${activateUrl}`,
-            ].join("\n"),
-          });
-          if (sentFounder) {
-            await env.DB.prepare(`UPDATE sf_orders SET founder_notified = 1 WHERE order_id = ?1`)
-              .bind(data.id)
-              .run();
-          }
-        }
-      } catch {
-        // ignore
       }
     }
     return jsonResponse({
@@ -947,7 +1100,7 @@ async function handleVerifyCheckout(request: Request, env: Env): Promise<Respons
       plan,
       email: restoreToken ? email : "",
       restoreToken,
-      alreadyClaimed,
+      alreadyClaimed: false,
     });
   } catch {
     return jsonResponse({ verified: false, error: "Verification failed" }, 500);
@@ -1147,7 +1300,7 @@ Return ONLY a valid JSON object matching this exact schema (no markdown fences, 
 }
 Rules:
 1. Extract EVERY single transaction line accurately. Never drop wrapped lines.
-2. Ensure openingBalance + sum(credits) - sum(debits) matches closingBalance to the exact cent.
+2. Copy balances as printed; never adjust amounts to force a match. For debit-only invoices and receipts with no opening balance, use openingBalance 0 and the printed positive grand total as closingBalance.
 3. All amounts must be numeric floats rounded to 2 decimal places.`;
 
     const userMessageContent = isVisionMode
@@ -1229,7 +1382,13 @@ Rules:
       if (tx.type === "credit") creditsCents += Math.round(tx.amount * 100);
       else debitsCents += Math.round(tx.amount * 100);
     }
-    const calculatedClosingCents = openingCents + creditsCents - debitsCents;
+    const documentType = String(parsed.documentType || "bank_statement");
+    // 与 src/lib/schema.ts 一致：零期初、纯支出的发票和收据按应付总额核对，现金流仍为负。
+    const isInvoiceOrReceipt = ["saas_invoice", "vat_receipt", "invoice", "receipt"].includes(documentType);
+    const calculatedClosingCents =
+      isInvoiceOrReceipt && openingCents === 0 && creditsCents === 0
+        ? debitsCents
+        : openingCents + creditsCents - debitsCents;
     const discrepancyCents = closingCents - calculatedClosingCents;
 
     if (env.DB) {
@@ -1251,7 +1410,7 @@ Rules:
 
     const result = {
       documentTitle: String(parsed.documentTitle || fileName),
-      documentType: String(parsed.documentType || "bank_statement"),
+      documentType,
       institution: String(parsed.institution || "Financial Institution"),
       accountOrInvoiceNumber: String(parsed.accountOrInvoiceNumber || "N/A"),
       statementPeriod: String(parsed.statementPeriod || "Statement Period"),
@@ -1293,7 +1452,8 @@ async function syncSfOutreachAttribution(
   eventName: string,
   meta?: Record<string, string | number | boolean>
 ): Promise<void> {
-  if (!env.DB || !meta) return;
+  // Public distribution is not one-to-one outreach. Never map it to an email.
+  if (!env.DB || !meta || String(meta.utm_source).trim().toLowerCase() === "launchpulse") return;
   try {
     const rawCampaign = String(meta.utm_campaign || "").trim().toLowerCase().slice(0, 80);
     if (!rawCampaign) return;
@@ -1344,6 +1504,20 @@ async function syncSfOutreachAttribution(
   }
 }
 
+// Bound event data without truncating JSON mid-field. Campaigns take priority.
+function serializeEventMeta(meta: Record<string, unknown> = {}): string {
+  const out: Record<string, unknown> = {};
+  for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "surface", "path", "format", "action", "preview", "bank", "source", "plan", "gate", "mode", "sampleId", "balanced", "count", "pages", "files", "txCount", "currency"]) {
+    const value = meta?.[key];
+    if (key === "utm_content" && (meta?.utm_source !== "launchpulse" ||
+        typeof value !== "string" || !/^[\p{L}\p{N}_. -]{1,48}$/u.test(value))) continue;
+    if (typeof value === "boolean" || typeof value === "number") out[key] = value;
+    if (typeof value === "string") out[key] = value.slice(0, 100);
+    if (JSON.stringify(out).length > 512) delete out[key];
+  }
+  return JSON.stringify(out);
+}
+
 async function handleEvent(request: Request, env: Env): Promise<Response> {
   const ip = getClientIp(request);
   if (!checkEdgeRateLimit(ip, "event", 60, 60_000)) {
@@ -1361,7 +1535,7 @@ async function handleEvent(request: Request, env: Env): Promise<Response> {
       await env.DB.prepare(
         `INSERT INTO sf_funnel_events (event, country, meta_json) VALUES (?1, ?2, ?3)`
       )
-        .bind(eventName, country, JSON.stringify(body.meta || {}).slice(0, 300))
+        .bind(eventName, country, serializeEventMeta(body.meta))
         .run();
       await syncSfOutreachAttribution(env, eventName, body.meta);
     }

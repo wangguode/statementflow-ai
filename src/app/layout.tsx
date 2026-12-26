@@ -1,34 +1,22 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
+const title = "Bank statements to Excel or CSV | StatementFlow AI";
+const description =
+  "Read a text PDF locally, check the closing balance and review rows before exporting to Excel, QuickBooks or Xero. Scans require optional cloud OCR.";
+
 export const metadata: Metadata = {
   metadataBase: new URL("https://statementflow.win"),
-  title: "StatementFlow AI — Bank Statements & Invoices to Verified Excel (.xlsx)",
-  description:
-    "Convert PDF bank statements, scanned statements, and VAT invoices into $0.00-reconciled native .xlsx Excel, QuickBooks 3-col CSV, and Xero 5-col CSV. 100% browser-local PDF extraction.",
+  title,
+  description,
   openGraph: {
-    title: "StatementFlow AI — Bank Statements to $0.00-Verified Excel & QuickBooks CSV",
-    description:
-      "Browser-local batch PDF bank statement parser + Vision OCR + deterministic double-entry reconciliation ($29 one-time lifetime unlock).",
+    title,
+    description,
     url: "https://statementflow.win",
     siteName: "StatementFlow AI",
-    images: [
-      {
-        url: "/og-statementflow.png",
-        width: 1200,
-        height: 630,
-        alt: "StatementFlow AI — Deterministic Financial Statement Reconciliation",
-      },
-    ],
     type: "website",
   },
-  twitter: {
-    card: "summary_large_image",
-    title: "StatementFlow AI — Bank Statements to $0.00-Verified Excel (.xlsx)",
-    description:
-      "Browser-local batch PDF parsing, Vision OCR & QuickBooks/Xero CSV export. $29 one-time lifetime unlock.",
-    images: ["/og-statementflow.png"],
-  },
+  twitter: { card: "summary", title, description },
   robots: {
     index: true,
     follow: true,
@@ -42,8 +30,7 @@ const APP_JSON_LD = {
   url: "https://statementflow.win",
   applicationCategory: "FinanceApplication",
   operatingSystem: "Web",
-  description:
-    "Deterministic client-side PDF bank statement and VAT invoice converter with $0.00 balance verification and native QuickBooks, Xero, and multi-sheet Excel (.xlsx) export.",
+  description,
   offers: [
     {
       "@type": "Offer",
@@ -53,7 +40,7 @@ const APP_JSON_LD = {
     },
     {
       "@type": "Offer",
-      name: "StatementFlow Pro Lifetime Unlock",
+      name: "StatementFlow full export license",
       price: "29.00",
       priceCurrency: "USD",
     },

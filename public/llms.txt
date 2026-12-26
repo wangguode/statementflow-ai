@@ -1,27 +1,20 @@
 # StatementFlow AI (https://statementflow.win)
 
-> Deterministic PDF bank statement, scanned statement, and tax invoice converter to zero-warning native Excel (.xlsx), QuickBooks Online 3-column CSV, and Xero 5-column CSV with $0.00 double-entry reconciliation.
+> Extract statement transactions, check the closing balance and review the rows before exporting to Excel or CSV.
 
-## Core Capabilities
-- **100% Browser-Local Batch Multi-PDF Parsing**: Uses client-side `pdfjs-dist` so digital bank statement PDFs are parsed locally in the browser tab without persistent server uploads.
-- **Multi-Month PDF Concurrent Merge**: Drop 2 to 12 monthly PDF statements at once to merge into one chronological ledger.
-- **Vision OCR for Scanned PDFs & Photos**: Extracts transactions from scanned bank statements and checks `Opening Balance + Total Credits - Total Debits = Closing Balance` to `$0.00` using deterministic integer-cent arithmetic (never relies on LLM math).
-- **Zero-Warning Native `.xlsx` + Accounting CSVs**: Exports multi-sheet OOXML `.xlsx` (Transactions + Reconciliation tabs), QuickBooks 3-col CSV (`Date,Description,Amount`), and Xero 5-col CSV (`*Date,*Amount,Payee,Description,Reference`) with formula-injection protection.
+## Reviewing a statement
+- [Synthetic example](https://statementflow.win/#example): download the split transaction and run it in Local mode. Expect three transactions and a closing balance of 129.75.
+- [Workspace](https://statementflow.win/#workbench): Local processes a single text document in the browser. Bank guides use session storage to pass text to the workspace. Saving recent results is optional.
+- Cloud AI OCR is required for scans, photos and batch merging. Running it sends text or page images to an extraction service and model provider. [Data handling](https://statementflow.win/privacy)
+- Compare opening balance plus credits minus debits with the reported closing balance. A zero difference does not rule out missing or offsetting entries. This is not reconciliation against a separate general ledger.
+- Bank guides describe import steps, not guaranteed compatibility. Check transaction counts, signs, dates and column mapping against the source before import.
 
-## Free Browser-Local Accounting Utilities (No Signup, Zero Upload)
-- [QuickBooks & Xero CSV Import Fixer](https://statementflow.win/tools/quickbooks-csv-fixer): Fixes invalid dates (MM/DD/YYYY vs DD/MM/YYYY), merges split Debit/Credit columns, strips currency symbols & accounting parentheses, removes exact duplicates, and flips credit card signs.
-- [OFX / QFX / QBO to CSV Converter](https://statementflow.win/tools/ofx-qbo-to-csv): Parses OFX 1.x (SGML) and OFX 2.x (XML) bank Web Connect files locally to fix QuickBooks Error -16802 and export clean CSVs.
+## Browser tools
+- [QuickBooks and Xero CSV import fixer](https://statementflow.win/tools/quickbooks-csv-fixer): review ambiguous dates, debit and credit columns, and signs. Identical rows are kept by default.
+- [OFX, QFX and QBO to CSV](https://statementflow.win/tools/ofx-qbo-to-csv): preview transactions and export for review.
 
-## Supported Banks & Formats (105+ Dedicated Converters)
-- US: JPMorgan Chase, Bank of America, Wells Fargo, Citibank, Capital One, Amex, Mercury, Relay, Brex, Ramp, PNC, US Bank, TD Bank.
-- UK & EU: Barclays, HSBC, Lloyds, NatWest, Santander, Monzo, Starling, Revolut, Wise, Deutsche Bank, Qonto, ING.
-- Canada, Australia & NZ: RBC, TD Canada Trust, BMO, Scotiabank, CIBC, CommBank, ANZ, NAB, Westpac, ASB, BNZ.
-- Accounting Software: QuickBooks Online, Xero, Wave, Sage, NetSuite, FreshBooks, Zoho Books, Actual Budget, Firefly III.
-
-## Pricing & Contact
-- Free Preview + Browser-Local CSV/OFX Utilities (up to 20 rows per free export)
-- Pro Lifetime Unlock: $29 one-time (no recurring subscription) via Creem.io
-- Bookkeeping Firm Pilot (14-Day, Unlimited Seats): $199 one-time
-- Self-Hosted Air-Gapped Docker: $999
-- Contact: hello@statementflow.win
-- GitHub: https://github.com/wangguode/statementflow-ai
+## Pricing and contact
+- Free preview; each separate browser tool allows up to 20 rows per free export. Full exports for your own statements require a $29 one-time license.
+- The $199 bookkeeping pilot lasts 14 days. Agree on layouts, columns and acceptance criteria before starting. Private deployment requires a separate assessment. Cloud OCR requires a network connection.
+- [Plans](https://statementflow.win/#pricing) · [Terms](https://statementflow.win/terms) · [GitHub](https://github.com/wangguode/statementflow-ai)
+- Contact: hello@statementflow.win. Use only synthetic or redacted examples.

@@ -1,3 +1,4 @@
+import { INFERRED_BALANCE } from "./heuristic-parser";
 import * as XLSX from "xlsx";
 import type { ExtractionResult } from "@/types/statement";
 
@@ -7,7 +8,7 @@ function isPureSignedNumber(value: string): boolean {
 
 function sanitizeFormulaCell(value: string): string {
   if (isPureSignedNumber(value)) return value;
-  return /^[=+\-@]/.test(value) ? `'${value}` : value;
+  return /^[=+\-@]/.test(value.trimStart()) ? `'${value}` : value;
 }
 
 function escapeCsvCell(value: string | number | undefined): string {
@@ -15,7 +16,7 @@ function escapeCsvCell(value: string | number | undefined): string {
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
   const str = String(value);
   // 防止非数值文本触发 CSV 公式注入（保留合法负数金额如 -1842.60 不加单引号，确保 QuickBooks / Xero 原生识别）
-  const safeStr = !isPureSignedNumber(str) && /^[=+\-@]/.test(str) ? `'${str}` : str;
+  const safeStr = sanitizeFormulaCell(str);
   if (/[",\n\r]/.test(safeStr)) {
     return `"${safeStr.replace(/"/g, '""')}"`;
   }
@@ -176,7 +177,7 @@ export function buildExcelWorkbookXml(data: ExtractionResult): string {
       <Row><Cell><Data ss:Type="String">Total Credits (+)</Data></Cell><Cell ss:StyleID="Currency"><Data ss:Type="Number">${rec.totalCredits.toFixed(2)}</Data></Cell></Row>
       <Row><Cell><Data ss:Type="String">Total Debits (-)</Data></Cell><Cell ss:StyleID="Currency"><Data ss:Type="Number">${rec.totalDebits.toFixed(2)}</Data></Cell></Row>
       <Row><Cell><Data ss:Type="String">Closing Balance</Data></Cell><Cell ss:StyleID="Currency"><Data ss:Type="Number">${rec.closingBalance.toFixed(2)}</Data></Cell></Row>
-      <Row><Cell><Data ss:Type="String">Reconciliation Status</Data></Cell><Cell><Data ss:Type="String">${rec.isBalanced ? "BALANCED (0.00 Discrepancy)" : `UNBALANCED (${rec.discrepancy.toFixed(2)})`}</Data></Cell></Row>
+      <Row><Cell><Data ss:Type="String">Reconciliation Status</Data></Cell><Cell><Data ss:Type="String">${data.meta.warnings?.includes(INFERRED_BALANCE) ? INFERRED_BALANCE : rec.isBalanced ? "BALANCED (0.00 Discrepancy)" : `UNBALANCED (${rec.discrepancy.toFixed(2)})`}</Data></Cell></Row>
     </Table>
   </Worksheet>
 </Workbook>`;
@@ -239,7 +240,7 @@ export function buildExcelXlsxBytes(data: ExtractionResult): Uint8Array {
     ["Closing Balance", Number(rec.closingBalance.toFixed(2))],
     [
       "Reconciliation Status",
-      rec.isBalanced
+      data.meta.warnings?.includes(INFERRED_BALANCE) ? INFERRED_BALANCE : rec.isBalanced
         ? "BALANCED (0.00 Discrepancy)"
         : `UNBALANCED (${rec.discrepancy.toFixed(2)})`,
     ],
@@ -257,18 +258,22 @@ export function triggerBrowserDownload(
   content: string | Uint8Array,
   fileName: string,
   mimeType: string
-): void {
+): "requested" | "cancelled" {
   const blobPart: BlobPart =
     content instanceof Uint8Array
       ? content.slice().buffer
       : content;
   const blob = new Blob([blobPart], { type: mimeType });
+  const anchor = document.createElement("a");
   const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  try {
+    anchor.href = url;
+    anchor.download = fileName;
+    document.body.appendChild(anchor);
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true, view: window });
+    return anchor.dispatchEvent(click) ? "requested" : "cancelled";
+  } finally {
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }

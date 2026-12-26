@@ -6,6 +6,7 @@ interface UtmSnapshot {
   utm_source?: string;
   utm_campaign?: string;
   utm_medium?: string;
+  utm_content?: string;
   landing_path?: string;
 }
 
@@ -20,14 +21,21 @@ export function captureAndGetUtm(): UtmSnapshot {
     const camp = params.get("utm_campaign")?.trim().slice(0, 80) || "";
     const med = params.get("utm_medium")?.trim().slice(0, 64) || "";
 
+    const placement = params.get("utm_content")?.trim() || "";
     if (src || camp || med) {
       const fresh: UtmSnapshot = {
         ...(src ? { utm_source: src } : {}),
         ...(camp ? { utm_campaign: camp } : {}),
         ...(med ? { utm_medium: med } : {}),
+        ...(src === "launchpulse" && /^[\p{L}\p{N}_. -]{1,48}$/u.test(placement)
+          ? { utm_content: placement } : {}),
         landing_path: window.location.pathname.slice(0, 100),
       };
-      window.sessionStorage.setItem(SF_UTM_STORAGE_KEY, JSON.stringify(fresh));
+      try {
+        window.sessionStorage.setItem(SF_UTM_STORAGE_KEY, JSON.stringify(fresh));
+      } catch {
+        // Current-page attribution still works when storage is disabled.
+      }
       return fresh;
     }
 
@@ -56,6 +64,7 @@ export function trackSfEvent(
       ...(utm.utm_source ? { utm_source: utm.utm_source } : {}),
       ...(utm.utm_campaign ? { utm_campaign: utm.utm_campaign } : {}),
       ...(utm.utm_medium ? { utm_medium: utm.utm_medium } : {}),
+      ...(utm.utm_content ? { utm_content: utm.utm_content } : {}),
       ...(meta || {}),
     };
     const payload = JSON.stringify({ event, meta: mergedMeta });

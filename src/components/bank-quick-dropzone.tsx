@@ -1,13 +1,13 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ShieldCheck, Upload } from "lucide-react";
 import { trackSfEvent } from "@/lib/telemetry";
 
 interface Props {
   bankSlug: string;
-  institutionName: string;
   targetFormat: string;
 }
 
@@ -15,22 +15,24 @@ interface Props {
  * 105 个银行 pSEO 落地页首屏内嵌直传组件：
  * 消除“必须再跳一次首页才能传 PDF”的二次流失，直接在子页完成本地解析并带数据直达 #workbench
  */
-export function BankQuickDropzone({ bankSlug, institutionName, targetFormat }: Props) {
+export function BankQuickDropzone({ bankSlug, targetFormat }: Props) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [problem, setProblem] = useState("");
   const [parsing, setParsing] = useState(false);
 
   useEffect(() => {
     trackSfEvent("page_view", {
       bank: bankSlug,
       surface: "pseo_bank",
-      ref: (document.referrer || "direct").slice(0, 80),
     });
   }, [bankSlug]);
 
   async function handleFiles(files: File[]) {
-    if (files.length === 0) return;
+    if (files.length === 0 || parsing) return;
+    setProblem("");
+    if (files.length > 12) return setProblem("Select up to 12 files per batch.");
     trackSfEvent("bank_dropzone_upload", {
       bank: bankSlug,
       count: files.length,
@@ -39,15 +41,17 @@ export function BankQuickDropzone({ bankSlug, institutionName, targetFormat }: P
     try {
       const extractedParts: Array<{ name: string; text: string }> = [];
       let scannedDetected = false;
-      for (const file of files.slice(0, 12)) {
+      let scanNotice = "";
+      for (const file of files) {
         const lower = file.name.toLowerCase();
         if (lower.endsWith(".pdf")) {
           const bytes = new Uint8Array(await file.arrayBuffer());
-          const { extractTextFromPdfBytes } = await import("@/lib/client-pdf");
+          const { extractTextFromPdfBytes, missingPageNotice } = await import("@/lib/client-pdf");
           const out = await extractTextFromPdfBytes(bytes);
-          if (out.text && out.text.trim().length > 0) {
+          if (out.textPages === out.pages && out.text.trim().length > 0) {
             extractedParts.push({ name: file.name, text: out.text });
           } else {
+            if (files.length === 1) scanNotice = missingPageNotice(out.unreadablePages);
             scannedDetected = true;
           }
         } else if (/\.(csv|txt|tsv)$/i.test(lower)) {
@@ -56,6 +60,10 @@ export function BankQuickDropzone({ bankSlug, institutionName, targetFormat }: P
         } else if (/\.(png|jpg|jpeg|webp)$/i.test(lower)) {
           scannedDetected = true;
         }
+      }
+      if (scannedDetected || extractedParts.length !== files.length) {
+        setProblem(scanNotice + "No files imported. Open the workspace for scans, or select only readable text statements here.");
+        return;
       }
       if (typeof window !== "undefined") {
         window.sessionStorage.setItem(
@@ -69,9 +77,9 @@ export function BankQuickDropzone({ bankSlug, institutionName, targetFormat }: P
           })
         );
       }
-      router.push(`/?bank=${encodeURIComponent(bankSlug)}#workbench`);
+      router.push("/#workbench");
     } catch {
-      router.push(`/?bank=${encodeURIComponent(bankSlug)}#workbench`);
+      setProblem("Unable to open these files. Try a single unlocked statement in the workspace.");
     } finally {
       setParsing(false);
     }
@@ -98,10 +106,10 @@ export function BankQuickDropzone({ bankSlug, institutionName, targetFormat }: P
       <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#494b52]">
         <span className="inline-flex items-center gap-1.5 text-[#111215]">
           <ShieldCheck className="size-4 text-emerald-600" />
-          100% Browser-Local
+          Local text import
         </span>
         <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] text-emerald-800">
-          $0.00 Math Proof
+          PDF · CSV · TXT
         </span>
       </div>
 
@@ -115,13 +123,19 @@ export function BankQuickDropzone({ bankSlug, institutionName, targetFormat }: P
           <Upload className="size-5" />
         </span>
         <span className="mt-2.5 text-sm font-semibold text-[#111215]">
-          {parsing ? "Parsing locally in browser..." : `Drop ${institutionName} PDF here`}
+          {parsing ? "Reading on this device…" : "Drop a text statement or choose a file"}
         </span>
         <span className="mt-1 text-xs text-[#494b52]">
-          Instant {targetFormat} preview · Zero cloud upload
+          Check the rows before exporting to {targetFormat}
         </span>
       </button>
 
+      <p className="mt-4 text-xs leading-relaxed text-slate-600">
+        File names and text pass through browser session storage. For scans or batch
+        merging, open the workspace and choose Cloud AI OCR. Running it sends text
+        or page images to the service and model provider.
+      </p>
+      {problem && <p role="alert" className="mt-3 text-sm text-red-800">{problem} <Link className="underline" href="/#workbench">Open workspace</Link></p>}
       <input
         ref={inputRef}
         type="file"

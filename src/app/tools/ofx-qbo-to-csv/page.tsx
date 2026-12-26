@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import OfxConverterClient from "./client";
 
 const title =
-  "OFX, QFX & QBO to CSV Converter (Browser-Local, Zero Upload) | StatementFlow";
+  "OFX, QFX & QBO to CSV Converter (Local file processing) | StatementFlow";
 const description =
-  "Convert Quicken .QFX, QuickBooks Web Connect .QBO, and .OFX bank files into clean CSV, QuickBooks 3-column CSV, or Xero 5-column CSV directly in your browser. Fixes Error -16802 with zero server uploads.";
+  "Convert Quicken .QFX, QuickBooks Web Connect .QBO, and .OFX bank files into clean CSV, QuickBooks 3-column CSV, or Xero 5-column CSV directly in your browser. Check transaction dates, amounts and counts before export.";
 
 export const metadata: Metadata = {
   title,
@@ -17,13 +17,11 @@ export const metadata: Metadata = {
     description,
     url: "/tools/ofx-qbo-to-csv",
     type: "website",
-    images: [{ url: "/og-statementflow.png", width: 1200, height: 630 }],
   },
   twitter: {
-    card: "summary_large_image",
+    card: "summary",
     title,
     description,
-    images: ["/og-statementflow.png"],
   },
   robots: {
     index: true,
